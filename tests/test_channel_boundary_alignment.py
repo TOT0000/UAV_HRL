@@ -468,9 +468,18 @@ class CompatibilityAndRegistryTest(unittest.TestCase):
                 )
                 return original_add(replay, state, action, next_state, **kwargs)
 
-            def capture_execution(simulator, proposals, step_time=1.0):
+            def capture_execution(
+                simulator,
+                proposals,
+                step_time=1.0,
+                *,
+                observation_time_seconds=None,
+            ):
                 energies = apply_joint_movement_proposals(
-                    simulator, proposals, step_time=step_time
+                    simulator,
+                    proposals,
+                    step_time=step_time,
+                    observation_time_seconds=observation_time_seconds,
                 )
                 captured["executions"].append(
                     {

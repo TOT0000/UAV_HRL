@@ -6,6 +6,8 @@ from unittest import mock
 import numpy as np
 import pytest
 
+import HRL_task_aware as hrl
+from HRL_task_aware import TrainingConfig, train
 from Packet_scheduler_v1 import PacketEngine
 from Simulator import Simulator
 from Task_assignment import Task
@@ -318,6 +320,189 @@ def test_quarter_second_position_updates_reset_continuous_outage_timer():
     metadata = env.assignment_metadata()["sustained_com_outage_reassignment"]
     assert metadata["outage_observation_interval_seconds"] == pytest.approx(0.25)
     assert metadata["assignment_trial_interval_seconds"] == pytest.approx(1.0)
+
+
+def _run_formal_routing_loop_outage_case(slot_positions):
+    environments = []
+    boundary_records = []
+    observation_times = []
+    routing_times = []
+    timer_after_substeps = []
+    original_initial = Simulator.prepare_initial_movement_interval
+    original_next = Simulator.prepare_next_movement_interval
+    original_apply = apply_joint_movement_proposals
+    original_run_routing_slot = hrl._run_routing_slot
+
+    def configure_initial_interval(env):
+        original_initial(env)
+        environments.append(env)
+        env._search_phase_over = True
+        env.visited_bitmap[:] = True
+        env.need_reassign = False
+        env.search_release_reassignment_pending = False
+        sr = env.SR_teams[0]
+        sr.x, sr.y, sr.z = 500.0, 500.0, 0.0
+        sr.assigned_gt_id = 0
+        env.advance_sr_teams = lambda observation_time_seconds=None: None
+        in_range_x = sr.x + math.sqrt(399.0**2 - 100.0**2)
+        env.uav_dict[1].x_u = float(in_range_x)
+        env.uav_dict[1].y_u = float(sr.y)
+        env.uav_dict[1].z_u = 100.0
+        env.uav_dict[2].x_u = float(sr.x)
+        env.uav_dict[2].y_u = float(sr.y)
+        env.uav_dict[2].z_u = 100.0
+        env.task_list = [Task(0, "COM", sr, 0)]
+        env.multi_tasks = {uid: [] for uid in range(env.num_UAV)}
+        env.multi_tasks[1] = [
+            {
+                "task_type": "COM",
+                "target_id": 0,
+                "target_obj_id": 0,
+                "target_pos": sr.get_position(),
+            }
+        ]
+        env._com_outage_since_by_pair = {}
+        env.observe_com_outage_state(
+            0.0, observation_source="assignment_commit"
+        )
+        assert env._com_outage_since_by_pair == {}
+
+    apply_count = 0
+
+    def apply_formal_substep(
+        env, proposals, step_time=1.0, *, observation_time_seconds=None
+    ):
+        nonlocal apply_count
+        observation_times.append(observation_time_seconds)
+        if apply_count < len(slot_positions):
+            sr = env.SR_teams[0]
+            distance = float(slot_positions[apply_count])
+            horizontal = math.sqrt(distance**2 - 100.0**2)
+            proposals[1]["new_position"] = (
+                float(sr.x + horizontal),
+                float(sr.y),
+                100.0,
+            )
+        apply_count += 1
+        energies = original_apply(
+            env,
+            proposals,
+            step_time=step_time,
+            observation_time_seconds=observation_time_seconds,
+        )
+        timer_after_substeps.append(dict(env._com_outage_since_by_pair))
+        return energies
+
+    def record_first_boundary(env, next_interval_index):
+        before = dict(env._com_outage_since_by_pair)
+        normal_assignment_pending = bool(env.need_reassign)
+        trial_count_before = int(env._com_reassignment_trial_count)
+        result = original_next(env, next_interval_index)
+        if int(next_interval_index) == 1:
+            boundary_records.append(
+                {
+                    "timer_before_boundary": before,
+                    "normal_assignment_pending": normal_assignment_pending,
+                    "trial_count_delta": int(env._com_reassignment_trial_count)
+                    - trial_count_before,
+                    "history": copy.deepcopy(env.com_reassignment_history),
+                    "result": bool(result),
+                }
+            )
+        return result
+
+    def record_routing_time(*args, **kwargs):
+        routing_times.append(float(kwargs["current_time"]))
+        return original_run_routing_slot(*args, **kwargs)
+
+    config = TrainingConfig(
+        total_episodes=1,
+        mode="custom",
+        episode_seconds=2,
+        warmup_joint_transitions=10_000,
+        routing_warmup_transitions=10_000,
+        batch_size=256,
+        enable_model_checkpoints=False,
+        enable_full_resume=False,
+        enable_plots=False,
+        enable_csv=False,
+        random_seed=977,
+    )
+    with (
+        mock.patch.object(
+            Simulator,
+            "prepare_initial_movement_interval",
+            new=configure_initial_interval,
+        ),
+        mock.patch.object(
+            Simulator,
+            "prepare_next_movement_interval",
+            new=record_first_boundary,
+        ),
+        mock.patch.object(
+            hrl,
+            "apply_joint_movement_proposals",
+            new=apply_formal_substep,
+        ),
+        mock.patch.object(
+            hrl,
+            "_run_routing_slot",
+            new=record_routing_time,
+        ),
+    ):
+        train(config)
+
+    assert len(environments) == 1
+    assert len(boundary_records) == 1
+    return (
+        observation_times,
+        routing_times,
+        timer_after_substeps,
+        boundary_records[0],
+    )
+
+
+def test_formal_routing_loop_starts_outage_at_slot_start_and_trials_at_one_second():
+    observation_times, routing_times, timers, boundary = (
+        _run_formal_routing_loop_outage_case(
+            [401.0, 401.0, 401.0, 401.0]
+        )
+    )
+
+    assert observation_times[:4] == pytest.approx([0.0, 0.25, 0.5, 0.75])
+    assert routing_times[:4] == pytest.approx(observation_times[:4])
+    assert timers[:4] == [
+        {(0, 1): 0.0},
+        {(0, 1): 0.0},
+        {(0, 1): 0.0},
+        {(0, 1): 0.0},
+    ]
+    assert boundary["timer_before_boundary"] == {(0, 1): 0.0}
+    assert boundary["normal_assignment_pending"] is False
+    assert boundary["trial_count_delta"] == 1
+    assert boundary["history"][-1]["time_seconds"] == pytest.approx(1.0)
+    assert boundary["history"][-1]["threshold_pairs"] == [[0, 1]]
+
+
+def test_formal_routing_loop_restarts_timer_after_connectivity_recovers():
+    observation_times, routing_times, timers, boundary = (
+        _run_formal_routing_loop_outage_case(
+            [401.0, 399.0, 401.0, 401.0]
+        )
+    )
+
+    assert observation_times[:4] == pytest.approx([0.0, 0.25, 0.5, 0.75])
+    assert routing_times[:4] == pytest.approx(observation_times[:4])
+    assert timers[:4] == [
+        {(0, 1): 0.0},
+        {},
+        {(0, 1): 0.5},
+        {(0, 1): 0.5},
+    ]
+    assert boundary["timer_before_boundary"] == {(0, 1): 0.5}
+    assert boundary["normal_assignment_pending"] is False
+    assert boundary["trial_count_delta"] == 0
+    assert boundary["history"] == []
 
 
 def _run_two_rejected_random_trials(seed):

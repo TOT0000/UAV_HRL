@@ -4172,6 +4172,13 @@ def train(
                 int(gt.id) for gt in env.gts if bool(gt.is_found)
             }
             for routing_slot in range(MOVEMENT_CONTROL_INTERVAL):
+                absolute_slot = interval * MOVEMENT_CONTROL_INTERVAL + routing_slot
+                slot_start_time = (
+                    float(absolute_slot) * config.routing_slot_seconds
+                )
+                # The committed position is used by packet service beginning
+                # at this slot boundary, so mobility observation and routing
+                # must share the exact same simulation timestamp.
                 # All UAV proposals come from one substep snapshot. The same
                 # decoded command is held across all four 0.25-second slots.
                 proposals = build_velocity_substep_proposals(
@@ -4189,7 +4196,10 @@ def train(
                     )
                 proposal_batches += 1
                 substep_energies = apply_joint_movement_proposals(
-                    env, proposals, step_time=config.routing_slot_seconds
+                    env,
+                    proposals,
+                    step_time=config.routing_slot_seconds,
+                    observation_time_seconds=slot_start_time,
                 )
                 interval_energies += substep_energies
                 energy_evaluations += int(substep_energies.size)
@@ -4254,7 +4264,6 @@ def train(
                     else routing_lifecycle.epsilon(ddqn_schedule_decay)
                 )
                 routing_epsilon_log.append(slot_epsilon)
-                absolute_slot = interval * MOVEMENT_CONTROL_INTERVAL + routing_slot
                 final_slot = (
                     interval == config.episode_seconds - 1
                     and routing_slot == MOVEMENT_CONTROL_INTERVAL - 1
@@ -4270,7 +4279,7 @@ def train(
                     ddqn,
                     routing_replay,
                     None,
-                    current_time=absolute_slot * config.routing_slot_seconds,
+                    current_time=slot_start_time,
                     done=final_slot,
                     delay_bound_steps=delay_bound_steps,
                     violation_stats=violation_stats,
