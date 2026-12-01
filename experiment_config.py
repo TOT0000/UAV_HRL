@@ -58,7 +58,7 @@ ROUTING_STATE_DIM = (
 )
 ROUTING_STATE_SCHEMA_VERSION = "16-uav-action-wise-gs-progress-v2"
 ROUTING_ACTION_SELECTION_CONTRACT_VERSION = (
-    "sequential-mrv-no-mutual-final-mask-replay-v2"
+    "gs-progress-lock-constrained-reachability-sequential-mrv-v3"
 )
 MUTUAL_NEXT_HOP_GUARD_VERSION = "routing-mrv-no-mutual-v2"
 MUTUAL_NEXT_HOP_GUARD_SPEC = {
@@ -77,7 +77,7 @@ MUTUAL_NEXT_HOP_GUARD_FINGERPRINT = hashlib.sha256(
     ).encode("utf-8")
 ).hexdigest()
 ROUTING_REPLAY_MASK_CONTRACT_VERSION = (
-    "actual-selection-and-next-actual-selection-mask-v1"
+    "actual-gs-reachable-selection-and-next-actual-selection-mask-v2"
 )
 ROI_COUNT_MIN = 2
 ROI_COUNT_MAX = 8
@@ -127,15 +127,16 @@ GROUND_ALTITUDE_M = 0.0
 UAV_MAX_ALTITUDE_M = 150.0
 TASK_POTENTIAL_NORMALIZATION_EPSILON = 1e-12
 TASK_POTENTIAL_CONTRACT_VERSION = (
-    "post-action-vs-com-mean-constraint-penalties-v16-com380-weight2"
+    "post-action-vs-com-mean-constraint-penalties-v17-com-linear380-250-weight1"
 )
 TASK_POTENTIAL_BETA_SEARCH = 0.0
 TASK_POTENTIAL_BETA_VS = 1.0
-TASK_POTENTIAL_BETA_COM = 2.0
+TASK_POTENTIAL_BETA_COM = 1.0
 MOVEMENT_CONSTRAINT_WEIGHT_C9 = 1.0
 MOVEMENT_CONSTRAINT_WEIGHT_C10 = 1.0
-MOVEMENT_CONSTRAINT_WEIGHT_COM = 2.0
+MOVEMENT_CONSTRAINT_WEIGHT_COM = 1.0
 COM_PENALTY_REFERENCE_DISTANCE_M = 380.0
+COM_PENALTY_DISTANCE_SCALE_M = 250.0
 SEARCH_CONTROLLER = "deterministic_region_frontier_manager"
 SEARCH_CONTROLLER_CONTRACT_VERSION = "region-frontier-hybrid-search-v1"
 SEARCH_TARGET_ALTITUDE_M = 120.0
@@ -151,11 +152,14 @@ SEARCH_FRONTIER_EPSILON = 1e-12
 COM_CAPACITY_POTENTIAL_WEIGHT = 0.5
 COM_DISTANCE_POTENTIAL_WEIGHT = 0.5
 ASSIGNMENT_CONTRACT_VERSION = (
-    "service-only-k-km-two-stage-km-single-random-typed-max-normalization-v3"
+    "service-only-k-km-fov-indirect-com-direct-com-shared-normalization-v4"
 )
 ASSIGNMENT_FLOW_BY_STRATEGY = MappingProxyType(
     {
-        "k_km": "FOV matching followed by COM matching with UAV reuse",
+        "k_km": (
+            "FOV matching, then non-direct-SR COM matching, then direct-SR "
+            "COM matching using one shared COM utility matrix"
+        ),
         "km": "single matching over the combined FOV and COM task set",
         "random_one_to_one": (
             "seeded feasibility-only FOV round followed by COM round; "
@@ -163,7 +167,7 @@ ASSIGNMENT_FLOW_BY_STRATEGY = MappingProxyType(
         ),
     }
 )
-METHOD_CONTRACT_VERSION = "centralized-16-uav-deterministic-region-search-v9"
+METHOD_CONTRACT_VERSION = "centralized-16-uav-deterministic-region-search-v10"
 DEFAULT_TRAINING_SEED = 20260817
 FORMAL_TRAINING_EPISODES = 1500
 FORMAL_CHECKPOINT_EPISODE = FORMAL_TRAINING_EPISODES
@@ -265,10 +269,10 @@ CHECKPOINT_EVALUATION_AGGREGATION_SCHEMA_VERSION = (
     "canonical-useful-goodput-service-only-v4"
 )
 ROUTING_REWARD_CONTRACT_VERSION = (
-    "shared-delivery-plus-sender-completed-hop-gs-progress-v10"
+    "shared-timely-delivery-only-completed-hop-diagnostics-v11"
 )
 ROUTING_REWARD_BITS_PER_UNIT = 10_000.0
-ROUTING_PROGRESS_REWARD_BETA = 1.0
+ROUTING_PROGRESS_REWARD_BETA = 0.0
 ROUTING_GS_PROGRESS_FORMULA = (
     "clip((d_3d(sender,GS)-d_3d(receiver,GS))/"
     "maximum_3d_communication_distance_m,-1,1)"
@@ -326,7 +330,7 @@ def validate_task_potential_weights():
     expected = {
         "C9": (MOVEMENT_CONSTRAINT_WEIGHT_C9, 1.0),
         "C10": (MOVEMENT_CONSTRAINT_WEIGHT_C10, 1.0),
-        "COM": (MOVEMENT_CONSTRAINT_WEIGHT_COM, 2.0),
+        "COM": (MOVEMENT_CONSTRAINT_WEIGHT_COM, 1.0),
     }
     invalid = {
         name: (actual, required)
@@ -355,9 +359,9 @@ def task_potential_contract_metadata(c10_penalty_enabled=False):
             "com_range": MOVEMENT_CONSTRAINT_WEIGHT_COM,
         },
         "reward_form": (
-            "base_reward - P_C9 - P_C10 - 2*raw_P_COM"
+            "base_reward - P_C9 - P_C10 - P_COM"
             if c10_penalty_enabled
-            else "base_reward - P_C9 - 2*raw_P_COM"
+            else "base_reward - P_C9 - P_COM"
         ),
         "aggregation": "mean over currently assigned pairs of each task type",
         "normalization_by_episode_steps": False,
@@ -381,11 +385,12 @@ def task_potential_contract_metadata(c10_penalty_enabled=False):
             "soft_constraint": True,
         },
         "com_range": {
-            "definition": "mean(max(0,1-380/(distance_3d+epsilon)))",
+            "definition": "mean(max(0,(distance_3d-380m)/250m))",
             "population": "all currently assigned COM UAV-SR pairs",
             "distance_dimensionality": "three_dimensional_3d",
             "s2u_range_m": S2U_COMMUNICATION_RANGE_M,
             "penalty_reference_distance_m": COM_PENALTY_REFERENCE_DISTANCE_M,
+            "penalty_distance_scale_m": COM_PENALTY_DISTANCE_SCALE_M,
             "weight": MOVEMENT_CONSTRAINT_WEIGHT_COM,
             "normalization_epsilon": TASK_POTENTIAL_NORMALIZATION_EPSILON,
         },
@@ -400,7 +405,7 @@ validate_task_potential_weights()
 
 _COMMON_METHOD = {
     "assignment": "k_km",
-    "assignment_rounds": 2,
+    "assignment_rounds": 3,
     "routing": "safe_ddqn",
     "task_observation": "full",
     "task_potential_enabled": True,
@@ -664,7 +669,7 @@ class MethodSpec:
     movement: str = "centralized_td3"
     routing: str = "safe_ddqn"
     task_observation: str = "full"
-    assignment_rounds: int = 2
+    assignment_rounds: int = 3
     lambda_mode: str = "dinkelbach"
     llm_enabled: bool = False
     agent: str = "td3"
@@ -1340,6 +1345,13 @@ def comparison_method_configuration(method_spec: MethodSpec) -> dict:
         "sr_initial_radius_m": SR_INITIAL_RADIUS_M,
         "sr_initial_layout": "gs-centered-quarter-arc-stable-sr-id-v2",
         "sr_direct_range_transition_reassigns_com": False,
+        "sustained_com_outage_reassignment": {
+            "continuous_seconds": 1.0,
+            "requires_sr_outside_s2g_range": True,
+            "requires_sr_com_distance_gt_m": S2U_COMMUNICATION_RANGE_M,
+            "trial_scope": "complete_method_assignment",
+            "commit_requires_complete_and_connected_candidate": True,
+        },
         "fov_ema_lifecycle_version": FOV_EMA_LIFECYCLE_VERSION,
         "sr_route_lifecycle_version": SR_ROUTE_LIFECYCLE_VERSION,
         "packet_qos_contract_version": PACKET_QOS_CONTRACT_VERSION,
@@ -1408,10 +1420,7 @@ def comparison_method_configuration(method_spec: MethodSpec) -> dict:
         "routing_reward_contract_version": ROUTING_REWARD_CONTRACT_VERSION,
         "routing_reward_formula": (
             "per_sender_slot_reward = slot_total_timely_useful_bits_"
-            "delivered_to_gs / 10000 + beta * sum_over_completed_"
-            "u2u_or_u2g_hops(packet_useful_bits * (sender_completion_"
-            "distance_to_gs - receiver_completion_distance_to_gs) / 400) "
-            "/ 10000"
+            "delivered_to_gs / 10000"
         ),
         "routing_reward_bits_per_unit": ROUTING_REWARD_BITS_PER_UNIT,
         "routing_reward_progress_beta": ROUTING_PROGRESS_REWARD_BETA,
@@ -1419,17 +1428,17 @@ def comparison_method_configuration(method_spec: MethodSpec) -> dict:
             MAX_3D_COMMUNICATION_DISTANCE_M
         ),
         "routing_reward_assignment": (
-            "shared_timely_delivery_reward_plus_sender_local_completed_hop_"
-            "progress; S2U excluded; late completed hops included"
+            "same shared timely-delivery reward for every UAV; completed-hop "
+            "and cross-slot progress retained only as diagnostics"
         ),
         "routing_reward_position_timing": (
-            "sender_and_receiver_actual_3d_positions_at_hop_completion"
+            "actual_3d_completion positions retained for hop diagnostics only"
         ),
         "routing_reward_cross_slot_timing": (
-            "credit_once_to_sender_transition_in_completion_slot"
+            "record completion once in its completion slot; no hop reward credit"
         ),
         "routing_episode_reward_aggregation": (
-            "sum_shared_delivery_once_per_slot_plus_all_sender_progress"
+            "sum_shared_delivery_once_per_slot"
         ),
         "routing_state_gs_progress_formula": ROUTING_GS_PROGRESS_FORMULA,
         "routing_gs_progress_normalization_reference_m": (
@@ -1443,7 +1452,9 @@ def comparison_method_configuration(method_spec: MethodSpec) -> dict:
             ROUTING_ACTION_SELECTION_CONTRACT_VERSION
         ),
         "routing_action_selection_policy": (
-            "legal_forwarding_actions_only_when_any_exist; sender_wait_only_when_no_forwarding_action_is_legal"
+            "physical links must strictly approach GS, survive HOL lock, and "
+            "lead through the lock-constrained graph to GS; legal forwarding "
+            "actions only when any exist, otherwise sender WAIT only"
         ),
         "routing_action_feature_groups": list(ROUTING_ACTION_FEATURE_GROUPS),
         "reference_u2u_max_capacity_mbps": (

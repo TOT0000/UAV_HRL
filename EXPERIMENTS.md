@@ -51,9 +51,10 @@ the corresponding deterministic Rician/Rayleigh expected capacity. The fixed
 reference remains available to non-assignment observation/channel paths but is
 not used for assignment. A separate feasibility mask and
 explicit dummy choices keep rows unmatched when no service task is available;
-solver-only infinities never enter the domain utility matrix. K-KM runs one
-FOV-only round followed by one COM-only round over all eligible UAVs, so a UAV
-may hold at most one FOV plus one COM task. KM runs one combined FOV/COM round
+solver-only infinities never enter the domain utility matrix. K-KM builds one
+complete normalized problem, then runs FOV, non-direct-SR COM, and direct-SR
+COM rounds in that order. Both COM rounds reuse the same normalized matrix and
+share one COM quota, so a UAV may hold at most one FOV plus one COM task. KM runs one combined FOV/COM round
 and assigns at most one service task per UAV;
 the former target-distance compatibility gate is disabled.
 
@@ -199,10 +200,11 @@ alter assignment to repair a predicted topology. Packet forwarding remains a
 generic multi-hop routing function available to every UAV under the unchanged
 safe-DDQN, standard-DQN, vanilla-DDQN and random-routing contracts.
 
-K-KM solves exactly two service stages at each existing new-RoI assignment
-boundary: one FOV matching followed by one COM matching. Both stages receive the
-same eligible UAV set; a UAV can therefore carry one FOV and one COM task, while
-each service target is assigned at most once. KM solves one combined FOV/COM
+K-KM solves exactly three service stages at each assignment boundary: FOV,
+COM for SRs currently outside the inclusive 100 m S2G boundary, then COM for
+SRs inside it. The COM stages use one shared full utility normalization and one
+COM quota. A UAV can therefore carry one FOV and one COM task, while each
+service target is assigned at most once. KM solves one combined FOV/COM
 matching and assigns at most one service task per UAV. Random assignment keeps
 its seeded feasible-pair behavior. Search-to-Hover release does not introduce a
 new service assignment boundary.
@@ -237,11 +239,13 @@ Relay diagnostics artifact.
   16 routing reward transitions for that slot. Episode-level routing reward is
   the sum of the global slot values, not the sum of those 16 replay copies.
   Capacity, queue delay, deadline, and soft GS progress remain routing-state
-  features but no longer contribute separate formal reward terms. The soft GS
+  features and completed-hop diagnostics but no longer contribute separate formal reward terms. The soft GS
   progress is still
   `clip((d_3D(sender,GS) - d_3D(receiver,GS)) / 400 m, -1, 1)`; a direct GS
-  action uses receiver distance zero and wait is exactly zero. Progress never
-  changes the existing action mask. Packet-path terminal cost attribution and
+  action uses receiver distance zero and wait is exactly zero. Progress is
+  diagnostic only. The action mask separately requires every physical edge
+  to strictly approach the GS and lead through the current HOL-lock-constrained
+  graph to the GS. Packet-path terminal cost attribution and
   the episode-level multiplier update are unchanged
 - production FOV/COM deadlines `0.015 s`/`0.010 s`; completion at the exact deadline
   is timely
@@ -345,8 +349,8 @@ counts, rather than an episode-number assumption, are authoritative.
 ## Movement constraint-reward contract
 
 Every method whose existing `task_potential_enabled` flag is true uses the
-post-action immediate reward `r_base - P_C9 - 2*raw_P_COM`. C9 has weight one;
-the COM penalty has weight two. Both are averaged over the currently assigned pairs of their own task
+post-action immediate reward `r_base - P_C9 - P_COM`. C9 and COM both have
+weight one. Both are averaged over the currently assigned pairs of their own task
 type, and are not divided by 60 or by a dynamic movement-step count. C10
 geometry, observations, feasibility checks, and diagnostics remain available,
 but its movement-reward weight is zero for every comparison method. The
@@ -413,9 +417,9 @@ mode are specified in `docs/replay_sampling_contract.md`. The auxiliary fields
 remain non-learning diagnostics; the authoritative actor/critic observation now
 separately includes the fixed SR blocks described below.
 
-For every assigned COM UAV-SR pair, the raw range penalty is
-`max(0,1-380/(d_3D+epsilon))`; its mean is multiplied exactly once by two in
-online and replay reward. The physical S2U range remains the separate inclusive
+For every assigned COM UAV-SR pair, the range penalty is
+`max(0,(d_3D-380 m)/250 m)`; its mean is subtracted once with unit weight in
+online and replay reward and remains linear above 380 m. The physical S2U range remains the separate inclusive
 400 m boundary. A direct-S2G SR retains its assigned UAV COM task and therefore
 still enters this readiness population. No duplicate C8
 penalty is applied to routing links already governed by their action masks.
@@ -427,14 +431,14 @@ The applied episode penalty is the sum of the weighted per-step means; the
 separate pooled-pair diagnostic is not multiplied by the step count. The
 optional `--record-reward-steps` JSONL stream exposes the same
 raw-versus-applied distinction during either training or evaluation without
-changing simulation RNG or learning. Reward-step schema v2 keeps
+changing simulation RNG or learning. Reward-step schema v3 keeps
 `llm_extra_reward` as the raw approved-design value and records both the
 runtime `llm_reward_beta` and `llm_extra_reward_weighted`; therefore
 `final_training_reward` is exactly reconstructable as movement reward after
 constraints plus weighted LLM reward, potential shaping and weighted RND bonus.
 
 The movement auxiliary-reward contract is
-`post-action-vs-com-mean-constraint-penalties-v16-com380-weight2`. TD3 and DDPG
+`post-action-vs-com-mean-constraint-penalties-v17-com-linear380-250-weight1`. TD3 and DDPG
 consume the same constraint definitions, random-movement methods publish the
 same environment/reward contract, and `*_no_task_potential` methods set all
 C9/C10/COM penalty weights to zero. In addition to UAV task/capacity fields, the
@@ -462,8 +466,12 @@ S2G is selected when SR-to-GS 3-D distance is at most 100 m. It uses the ground
 path-loss contract `38.46 + 40 log10(max(d, 1 m) / 1 m)` dB, the SR's 23 dBm
 transmit power, and an independent mean-one exponential Rayleigh power gain
 that is held for each 5 ms fading block. Outside that boundary the SR retains
-its assigned COM UAV and attempts S2U only within the 400 m S2U range; crossing
-the S2G boundary does not trigger task reassignment. An incomplete first hop
+its assigned COM UAV and attempts S2U only within the 400 m S2U range. When an
+indirect SR remains more than 400 m from that UAV for one continuous second,
+the method's complete assignment is trialled at the next movement boundary and
+committed only if all service tasks remain assigned, at least one threshold SR
+is reconnected, and every previously connected indirect SR stays connected.
+An incomplete first hop
 restarts from the full packet if its link type or receiver changes, while
 retaining packet identity, deadline, FIFO order, and already-counted violation
 status.
@@ -954,8 +962,8 @@ episode-end settlement. Queue capacity, hop limits, and other non-time limits
 remain active. The primary movement goodput, replay reward, Dinkelbach
 numerator, training/evaluation EE, and paper EE plots use all completely
 delivered useful bits (on-time plus late) divided by UAV movement energy.
-Safe-DDQN routing reward uses shared timely GS delivery plus sender-local signed
-GS-distance progress for every completed U2U/U2G hop. Per-episode outputs retain
+Safe-DDQN routing reward uses only shared timely GS delivery; sender-local signed
+GS-distance progress for completed U2U/U2G hops remains diagnostic. Per-episode outputs retain
 `timely_energy_efficiency_mbit_per_j`, `total_timely_useful_bits`,
 `total_late_useful_bits`, and `total_all_useful_bits`; fields containing
 `timely` never include late delivery. FOV useful bits in both classes use the

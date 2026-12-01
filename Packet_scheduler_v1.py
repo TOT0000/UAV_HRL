@@ -30,7 +30,6 @@ from experiment_config import (
     PRODUCTION_PACKET_INJECTION_CUTOFF_SECONDS,
     PRODUCTION_TASK_DEADLINE_SECONDS,
     ROUTING_ACTION_FEATURE_GROUPS,
-    ROUTING_PROGRESS_REWARD_BETA,
     ROUTING_REWARD_BITS_PER_UNIT,
 )
 from fov_ema_lifecycle import validate_fov_ema_state
@@ -38,7 +37,7 @@ import numpy as np
 
 
 PACKET_ENGINE_CHECKPOINT_SCHEMA_VERSION = (
-    "event-time-s2g-attempt-airtime-plus-completed-hop-progress-reward-v10"
+    "event-time-s2g-attempt-airtime-delivery-only-hop-diagnostics-v11"
 )
 
 
@@ -1327,6 +1326,20 @@ class PacketEngine:
         self._mark_queue_topology_changed(sr_id=sr_id)
         return desired_type, desired_receiver
 
+    def synchronize_assignment_first_hops(self, env, sr_ids):
+        """Apply a committed COM reassignment to incomplete SR first hops.
+
+        Only an SR HOL can have partial service.  Changing its endpoint resets
+        the transmitted progress through ``synchronize_sr_first_hop`` while
+        preserving packet identity, generation time, deadline, and violation
+        state.  Packets already admitted to a UAV are deliberately untouched.
+        """
+
+        for sr_id in sorted({int(value) for value in sr_ids}):
+            packet = self.get_sr_hol_packet(sr_id)
+            if packet is not None:
+                self.synchronize_sr_first_hop(env, sr_id, packet)
+
     def active_s2u_links(self, env):
         links = {}
         for sr_id in sorted(self.sr_queues):
@@ -1483,6 +1496,73 @@ class PacketEngine:
             if locked_is_physical:
                 mask[locked_receiver] = True
         return mask
+
+    def get_gs_reachable_action_masks(self, env, physical_masks=None):
+        """Return per-sender masks after progress, lock, and reachability gates.
+
+        The graph is built once for the slot.  Edges must be physically legal,
+        strictly reduce three-dimensional distance to the GS, survive the HOL
+        receiver lock, and lead to a node that itself has a route to the GS.
+        The sender/self entry remains the WAIT action in every returned mask.
+        """
+
+        gs_id = int(env.GS_ID)
+        if gs_id != self.num_UAV:
+            raise ValueError("routing action GS id must equal num_UAV")
+        if physical_masks is None:
+            physical_masks = {
+                uid: env.get_routing_action_mask(uid)
+                for uid in range(self.num_UAV)
+            }
+        gs_position = np.asarray(env.GS_pos, dtype=float)
+        uav_positions = {
+            uid: np.asarray(env.uav_dict[uid].get_position(), dtype=float)
+            for uid in range(self.num_UAV)
+        }
+        gs_distances = {
+            uid: float(np.linalg.norm(position - gs_position))
+            for uid, position in uav_positions.items()
+        }
+        graph_masks = {}
+        for sender in range(self.num_UAV):
+            mask = self.get_effective_action_mask(
+                env, sender, physical_masks[int(sender)]
+            )
+            for receiver in range(self.num_UAV + 1):
+                if receiver == sender or not mask[receiver]:
+                    continue
+                receiver_distance = 0.0 if receiver == gs_id else gs_distances[receiver]
+                if not receiver_distance < gs_distances[sender]:
+                    mask[receiver] = False
+            graph_masks[sender] = mask
+
+        reachable = set()
+        changed = True
+        while changed:
+            changed = False
+            for sender in range(self.num_UAV):
+                if sender in reachable:
+                    continue
+                mask = graph_masks[sender]
+                if bool(mask[gs_id]) or any(
+                    receiver in reachable and bool(mask[receiver])
+                    for receiver in range(self.num_UAV)
+                    if receiver != sender
+                ):
+                    reachable.add(sender)
+                    changed = True
+
+        final_masks = {}
+        for sender, graph_mask in graph_masks.items():
+            final = np.zeros(self.num_UAV + 1, dtype=bool)
+            final[sender] = True
+            if sender in reachable:
+                final[gs_id] = bool(graph_mask[gs_id])
+                for receiver in reachable:
+                    if receiver != sender:
+                        final[receiver] = bool(graph_mask[receiver])
+            final_masks[sender] = final
+        return final_masks
 
     def _record_routing_decision_diagnostics(
         self,
@@ -2608,12 +2688,8 @@ class PacketEngine:
         result["global_routing_reward"] = global_reward
         for sender in actions:
             sender = int(sender)
-            result["reward_by_sender"][sender] = (
-                global_reward + result["progress_reward_by_sender"][sender]
-            )
-        result["total_routing_reward"] = (
-            global_reward + result["progress_routing_reward"]
-        )
+            result["reward_by_sender"][sender] = global_reward
+        result["total_routing_reward"] = global_reward
         result["shared_reward_row_sum"] = global_reward * len(actions)
         result["routing_reward_row_sum"] = math.fsum(
             result["reward_by_sender"].values()
@@ -3195,12 +3271,9 @@ class PacketEngine:
         )
         useful_bits = packet_useful_bits_for_routing_progress(pkt)
         gs_progress = completed_hop_gs_progress(env, sender, receiver)
-        progress_reward = (
-            ROUTING_PROGRESS_REWARD_BETA
-            * useful_bits
-            * gs_progress
-            / ROUTING_REWARD_BITS_PER_UNIT
-        )
+        # Completed-hop progress remains observable for diagnostics, but the
+        # routing reward contract is delivery-only.
+        progress_reward = 0.0
         if not math.isfinite(progress_reward):
             raise ValueError("completed-hop routing progress reward is non-finite")
         tolerance = event_time_tolerance_seconds(
@@ -4344,12 +4417,8 @@ class PacketEngine:
         result["delivery_routing_reward"] = global_reward
         result["global_routing_reward"] = global_reward
         for sender in actions:
-            result["reward_by_sender"][sender] = (
-                global_reward + result["progress_reward_by_sender"][sender]
-            )
-        result["total_routing_reward"] = (
-            global_reward + result["progress_routing_reward"]
-        )
+            result["reward_by_sender"][sender] = global_reward
+        result["total_routing_reward"] = global_reward
         result["shared_reward_row_sum"] = global_reward * len(actions)
         result["routing_reward_row_sum"] = math.fsum(
             result["reward_by_sender"].values()

@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from experiment_config import (
+    COM_PENALTY_DISTANCE_SCALE_M,
     COM_PENALTY_REFERENCE_DISTANCE_M,
     COM_CAPACITY_POTENTIAL_WEIGHT,
     COM_DISTANCE_POTENTIAL_WEIGHT,
@@ -750,14 +751,10 @@ def movement_constraint_penalties(env):
             if not math.isfinite(distance):
                 raise ValueError("assigned COM pair has non-finite 3-D distance")
             raw_penalty = float(
-                max(
-                    0.0,
-                    1.0
-                    - COM_PENALTY_REFERENCE_DISTANCE_M
-                    / (distance + TASK_POTENTIAL_NORMALIZATION_EPSILON),
-                )
+                max(0.0, distance - COM_PENALTY_REFERENCE_DISTANCE_M)
+                / COM_PENALTY_DISTANCE_SCALE_M
             )
-            com_values.append(min(raw_penalty, 1.0))
+            com_values.append(raw_penalty)
             com_distances_m.append(distance)
             if distance <= S2U_COMMUNICATION_RANGE_M + 1e-9:
                 com_in_range += 1
@@ -786,6 +783,7 @@ def movement_constraint_penalties(env):
         ),
         "com_range_penalty_weight": MOVEMENT_CONSTRAINT_WEIGHT_COM,
         "com_penalty_reference_distance_m": COM_PENALTY_REFERENCE_DISTANCE_M,
+        "com_penalty_distance_scale_m": COM_PENALTY_DISTANCE_SCALE_M,
         "com_range_sample_count": com_count,
         "com_distance_min_m": min(com_distances_m) if com_distances_m else None,
         "com_distance_mean_m": (

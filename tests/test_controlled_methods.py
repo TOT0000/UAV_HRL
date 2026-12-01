@@ -237,7 +237,7 @@ class ControlledMethodRegistryTest(unittest.TestCase):
                     self.assertFalse(metadata["c10_penalty_enabled"])
                     self.assertEqual(
                         metadata["effective_movement_constraint_penalty_weights"],
-                        {"c9": 1.0, "c10": 0.0, "com_range": 2.0},
+                        {"c9": 1.0, "c10": 0.0, "com_range": 1.0},
                     )
                     self.assertEqual(
                         result["dinkelbach_state"][
@@ -265,16 +265,16 @@ class ControlledMethodRegistryTest(unittest.TestCase):
     def test_new_methods_resolve_orthogonal_strategies(self):
         expected = {
             "td3_dinkelbach_wo_ta": (
-                "k_km", "td3", "dinkelbach", "masked", "safe_ddqn", 2
+                "k_km", "td3", "dinkelbach", "masked", "safe_ddqn", 3
             ),
             "td3_dinkelbach_dqn": (
-                "k_km", "td3", "dinkelbach", "full", "dqn", 2
+                "k_km", "td3", "dinkelbach", "full", "dqn", 3
             ),
             "td3_dinkelbach_ddqn": (
-                "k_km", "td3", "dinkelbach", "full", "ddqn", 2
+                "k_km", "td3", "dinkelbach", "full", "ddqn", 3
             ),
             "kkm_random_action_random_routing": (
-                "k_km", "random", "ratio", "full", "random", 2
+                "k_km", "random", "ratio", "full", "random", 3
             ),
             "km_td3_dinkelbach": (
                 "km", "td3", "dinkelbach", "full", "safe_ddqn", 1
@@ -316,7 +316,7 @@ class ControlledRewardTest(unittest.TestCase):
             4.0, 2.0, 0.25, self.penalties,
             reward_mode="dinkelbach", task_potential_enabled=False,
         )
-        self.assertAlmostEqual(shaped - unshaped, -1.0)
+        self.assertAlmostEqual(shaped - unshaped, -0.6)
         self.assertAlmostEqual(unshaped, 3.5)
 
     def test_ratio_reward_is_safe_and_does_not_use_lambda(self):

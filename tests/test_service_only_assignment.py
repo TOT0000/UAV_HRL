@@ -18,7 +18,7 @@ from utils_update_v2 import ReplayBufferJoint
 
 @pytest.mark.parametrize(
     "strategy,rounds",
-    [("k_km", 2), ("km", 1), ("random_one_to_one", 2)],
+    [("k_km", 3), ("km", 1), ("random_one_to_one", 2)],
 )
 def test_every_assignment_strategy_materializes_only_service_or_fallback_roles(
     strategy, rounds
@@ -79,7 +79,7 @@ def test_reward_contains_only_base_and_current_constraints():
             "com_range_penalty_mean": 0.3,
         },
     )
-    assert reward == pytest.approx(2.8)
+    assert reward == pytest.approx(3.1)
     assert "beta_relay" not in inspect.signature(
         ReplayBufferJoint._reward_numpy
     ).parameters

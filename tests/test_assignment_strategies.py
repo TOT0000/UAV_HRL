@@ -193,44 +193,45 @@ class AssignmentCompatibilityTest(unittest.TestCase):
         np.testing.assert_array_equal(problem.utility_matrix, utility)
         self.assertEqual(solve_assignment_with_dummies(utility, feasible), [(0, 0)])
 
-    def test_k_km_is_two_typed_stages_and_km_is_one_combined_stage(self):
+    def test_k_km_uses_one_problem_for_three_typed_rounds_and_km_one_round(self):
         fov = self._task(0, "FOV", 0.0, 0.0)
-        com = self._task(1, "COM", 100.0, 0.0)
-        search = self._task(2, "Search", 0.0, 0.0)
-        tasks = [fov, com, search]
+        indirect_com = self._task(1, "COM", 100.0, 0.0, target_id=1)
+        direct_com = self._task(2, "COM", 100.0, 0.0, target_id=2)
+        search = self._task(3, "Search", 0.0, 0.0)
+        tasks = [fov, indirect_com, direct_com, search]
         combined = AssignmentProblem(
             uav_ids=(0, 1),
-            tasks=(fov, com),
-            original_task_indices=(0, 1),
-            utility_matrix=np.asarray([[1.0, 0.9], [0.8, 1.0]]),
-            feasible_mask=np.ones((2, 2), dtype=bool),
-            raw_fov_utility=np.zeros((2, 2)),
-            raw_com_utility=np.zeros((2, 2)),
+            tasks=(fov, indirect_com, direct_com),
+            original_task_indices=(0, 1, 2),
+            utility_matrix=np.asarray([[1.0, 0.9, 0.7], [0.8, 1.0, 0.6]]),
+            feasible_mask=np.ones((2, 3), dtype=bool),
+            raw_fov_utility=np.zeros((2, 3)),
+            raw_com_utility=np.zeros((2, 3)),
         )
-        typed = {
-            ("FOV",): AssignmentProblem(
-                uav_ids=(0, 1), tasks=(fov,), original_task_indices=(0,),
-                utility_matrix=np.asarray([[1.0], [0.0]]),
-                feasible_mask=np.ones((2, 1), dtype=bool),
-                raw_fov_utility=np.zeros((2, 1)), raw_com_utility=np.zeros((2, 1)),
-            ),
-            ("COM",): AssignmentProblem(
-                uav_ids=(0, 1), tasks=(com,), original_task_indices=(1,),
-                utility_matrix=np.asarray([[1.0], [0.0]]),
-                feasible_mask=np.ones((2, 1), dtype=bool),
-                raw_fov_utility=np.zeros((2, 1)), raw_com_utility=np.zeros((2, 1)),
-            ),
-        }
 
-        kkm = UAVAssigner(SimpleNamespace())
-        stages = []
-        def typed_problem(*_args, candidate_task_types, **_kwargs):
-            stages.append(tuple(candidate_task_types))
-            return typed[tuple(candidate_task_types)]
-        with mock.patch.object(kkm, "build_problem", side_effect=typed_problem):
+        env = SimpleNamespace(is_s2g_in_range=lambda sr_id: int(sr_id) == 2)
+        kkm = UAVAssigner(env)
+        with mock.patch.object(kkm, "build_problem", return_value=combined) as build:
             assignments = kkm.assign_tasks([0, 1], tasks, K=99, strategy="k_km")
-        self.assertEqual(stages, [("FOV",), ("COM",)])
-        self.assertEqual([item[1] for item in assignments[0]], ["FOV", "COM"])
+        self.assertEqual(build.call_count, 1)
+        self.assertEqual(len(kkm.last_round_problems), 3)
+        for utility, _mask in kkm.last_round_problems:
+            np.testing.assert_array_equal(utility, combined.utility_matrix)
+        np.testing.assert_array_equal(
+            kkm.last_round_problems[0][1],
+            [[True, False, False], [True, False, False]],
+        )
+        np.testing.assert_array_equal(
+            kkm.last_round_problems[1][1],
+            [[False, True, False], [False, True, False]],
+        )
+        # UAV 1 already consumed its COM quota in round two.
+        np.testing.assert_array_equal(
+            kkm.last_round_problems[2][1],
+            [[False, False, True], [False, False, False]],
+        )
+        self.assertEqual(sum(item[1] == "COM" for item in assignments[0]), 1)
+        self.assertEqual(sum(item[1] == "COM" for item in assignments[1]), 1)
         self.assertTrue(all(len(value) <= 2 for value in assignments.values()))
 
         km = UAVAssigner(SimpleNamespace())
@@ -241,6 +242,27 @@ class AssignmentCompatibilityTest(unittest.TestCase):
         self.assertTrue(all(len(value) <= 1 for value in assignments.values()))
         selected = [item[0] for value in assignments.values() for item in value]
         self.assertEqual(len(selected), len(set(selected)))
+
+    def test_k_km_can_assign_com_to_uav_beyond_400m(self):
+        env = Simulator(num_UAV=16)
+        env.num_GT = 2
+        env.reset_environment()
+        sr = env.SR_teams[0]
+        sr.assigned_gt_id = 0
+        sr.x, sr.y, sr.z = 0.0, 0.0, 0.0
+        env.is_s2g_in_range = lambda _sr_id: False
+        uav = env.uav_dict[1]
+        uav.x_u, uav.y_u, uav.z_u = 400.000001, 0.0, 0.0
+        task = Task(0, "COM", sr, 0)
+
+        assigner = UAVAssigner(env)
+        assignments = assigner.assign_tasks(
+            [1], [task], K=3, strategy="k_km"
+        )
+
+        self.assertEqual(assigner.last_round_problems[1][0][0, 0], 0.0)
+        self.assertTrue(assigner.last_round_problems[1][1][0, 0])
+        self.assertEqual(assignments[1][0][1], "COM")
 
 
 class AssignmentLifecycleTest(unittest.TestCase):

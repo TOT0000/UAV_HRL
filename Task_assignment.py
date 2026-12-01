@@ -210,26 +210,88 @@ class UAVAssigner:
                 candidate_task_types=SERVICE_TASK_TYPES,
             )
         else:
-            # K-KM is explicitly two-stage: all discovered FOV tasks first,
-            # then all COM tasks.  The COM round may reuse a UAV selected by
-            # the FOV round, yielding at most one task of each type per UAV.
-            self.assign_uav_tasks_k_times(
+            self.assign_k_km_three_rounds(
                 uav_id_list,
                 task_list,
-                K=1,
+                K=K,
                 coverage_threshold=coverage_threshold,
-                candidate_task_types=("FOV",),
             )
-            fov_rounds = list(self.last_round_problems)
-            self.assign_uav_tasks_k_times(
-                uav_id_list,
-                task_list,
-                K=1,
-                coverage_threshold=coverage_threshold,
-                candidate_task_types=("COM",),
-                initial_assignments=self.assignments,
-            )
-            self.last_round_problems = fov_rounds + self.last_round_problems
+        return self.assignments
+
+    def assign_k_km_three_rounds(
+        self,
+        uav_list,
+        task_list,
+        *,
+        K=3,
+        coverage_threshold=SEARCH_COVERAGE_THRESHOLD,
+    ):
+        """Assign FOV, non-direct COM, then direct COM from one problem.
+
+        The complete problem is normalized once.  In particular, both COM
+        rounds select columns from the same normalized COM utility matrix, so
+        splitting SR teams by their current S2G reachability cannot rescale
+        their scores.  A UAV may hold one FOV and one COM assignment, but the
+        COM row quota spans both COM rounds.
+        """
+
+        problem = self.build_problem(
+            uav_list,
+            task_list,
+            coverage_threshold=coverage_threshold,
+            candidate_task_types=SERVICE_TASK_TYPES,
+        )
+        self.assignments = {int(uid): [] for uid in uav_list}
+        self.last_round_problems = []
+        if not problem.tasks:
+            return self.assignments
+        available = set(problem.original_task_indices)
+        round_count = min(max(int(K), 0), 3)
+
+        def column_in_round(task, round_index):
+            if round_index == 0:
+                return task.task_type == "FOV"
+            if task.task_type != "COM":
+                return False
+            direct = bool(self.env.is_s2g_in_range(int(task.target_obj_id)))
+            return (round_index == 2) if direct else (round_index == 1)
+
+        for round_index in range(round_count):
+            feasible = problem.feasible_mask.copy()
+            for column, (original_index, task) in enumerate(
+                zip(problem.original_task_indices, problem.tasks)
+            ):
+                if (
+                    original_index not in available
+                    or not column_in_round(task, round_index)
+                ):
+                    feasible[:, column] = False
+            for row, uav_id in enumerate(problem.uav_ids):
+                assigned_types = {
+                    entry[1] for entry in self.assignments[int(uav_id)]
+                }
+                if round_index == 0 and "FOV" in assigned_types:
+                    feasible[row, :] = False
+                if round_index in {1, 2} and "COM" in assigned_types:
+                    feasible[row, :] = False
+
+            # Do not call _round_utility here: it intentionally renormalizes a
+            # subset and would give the two COM groups different scales.
+            utility = problem.utility_matrix.copy()
+            self.last_round_problems.append((utility.copy(), feasible.copy()))
+            for row, column in solve_assignment_with_dummies(utility, feasible):
+                original_index = problem.original_task_indices[column]
+                if original_index not in available or not feasible[row, column]:
+                    raise AssertionError("assignment result failed post-solve validation")
+                task = problem.tasks[column]
+                self.assignments[problem.uav_ids[row]].append(
+                    (
+                        original_index,
+                        task.task_type,
+                        float(utility[row, column]),
+                    )
+                )
+                available.remove(original_index)
         return self.assignments
 
     def _candidate_tasks(

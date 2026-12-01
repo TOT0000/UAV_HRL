@@ -541,7 +541,10 @@ def test_rendered_llm_runtime_policy_matches_effective_speed_guard_and_safe_qos(
     assert s2g["path_loss_exponent"] == pytest.approx(4.0)
     assert s2g["fading_block_seconds"] == pytest.approx(0.005)
     assert "Rayleigh" in s2g["small_scale_fading"]
-    assert "does not trigger task reassignment" in environment["sr_first_hop_policy"]
+    assert "continuously beyond the S2U range for one second" in environment[
+        "sr_first_hop_policy"
+    ]
+    assert "validated full task-reassignment trial" in environment["sr_first_hop_policy"]
     prompt_root = Path(__file__).resolve().parents[1] / "prompts"
     template = (prompt_root / "llm_explorer_system.txt").read_text(
         encoding="utf-8"
@@ -1276,9 +1279,9 @@ def test_first_gen_penalty_contract_and_capacity_normalizers_are_runtime_derived
         "P_C10 = w_C10 * mean_over_S_C10(1 - clip(min(d_L,d_R)/(r+epsilon),0,1))"
     )
     assert penalties["COM"]["formula"] == (
-        "P_COM = w_COM * mean_over_S_COM(max(0,1-380/(D_3D+epsilon)))"
+        "P_COM = w_COM * mean_over_S_COM(max(0,(D_3D-380m)/250m))"
     )
-    assert penalties["weights"] == {"w_C9": 1.0, "w_C10": 0.0, "w_COM": 2.0}
+    assert penalties["weights"] == {"w_C9": 1.0, "w_C10": 0.0, "w_COM": 1.0}
     assert penalties["normalization_epsilon"] == 1e-12
     assert penalties["C9"]["population"] == "currently assigned FOV pairs"
     assert "C9-valid" in penalties["C10"]["population"]

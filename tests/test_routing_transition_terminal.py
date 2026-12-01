@@ -61,7 +61,7 @@ class RoutingTransitionTerminalTest(unittest.TestCase):
     def run_slot(
         self, actions, capacities, episode_done=False, current_time=0.0
     ):
-        def allocate(proposed, s2u_links=None):
+        def allocate(proposed, s2u_links=None, s2g_links=None):
             active = {
                 (sender, receiver): capacities.get((sender, receiver), 0.0)
                 for sender, receiver in proposed.items()
@@ -70,6 +70,10 @@ class RoutingTransitionTerminalTest(unittest.TestCase):
                 (sr, receiver): capacities.get(("S2U", sr, receiver), 0.0)
                 for sr, receiver in dict(s2u_links or {}).items()
             }
+            for sr in dict(s2g_links or {}):
+                active[("S2G", int(sr), self.env.GS_ID)] = capacities.get(
+                    ("S2G", int(sr), self.env.GS_ID), 0.0
+                )
             self.env.active_link_capacity_profiles_mbps = {
                 link: np.full(50, value, dtype=float)
                 for link, value in active.items()
@@ -110,15 +114,10 @@ class RoutingTransitionTerminalTest(unittest.TestCase):
         self.assertEqual(self.stats["COM"]["timely_delivered_packets"], 1)
         self.assertEqual(self.stats["COM"]["deadline_violated_packets"], 0)
         delivery_reward = 100.0 / 10_000.0
-        progress_reward = (
-            100.0
-            * completed_hop_gs_progress(self.env, 0, self.env.GS_ID)
-            / 10_000.0
-        )
         sender_index = replay.latest_index_by_agent[0]
         self.assertAlmostEqual(
             float(replay.reward[sender_index, 0]),
-            delivery_reward + progress_reward,
+            delivery_reward,
             places=7,
         )
         for uid in range(1, self.env.num_UAV):
@@ -191,6 +190,9 @@ class RoutingTransitionTerminalTest(unittest.TestCase):
         sr = self.env.SR_teams[0]
         sr.assigned_gt_id = 0
         receiver = 1
+        receiver_position = self.env.uav_dict[receiver].get_position()
+        sr.x, sr.y, sr.z = receiver_position[0], receiver_position[1], 0.0
+        self.env._invalidate_routing_geometry_cache()
         self.env.multi_tasks[receiver] = [
             {
                 "task_type": "COM",
@@ -222,7 +224,7 @@ class RoutingTransitionTerminalTest(unittest.TestCase):
         ("td3_dinkelbach", "safe_ddqn"),
     ],
 )
-def test_all_learning_routing_agents_store_sender_local_progress(
+def test_all_learning_routing_agents_store_shared_delivery_only_reward(
     method_id, routing_kind
 ):
     env = Simulator(num_UAV=16)
@@ -289,14 +291,11 @@ def test_all_learning_routing_agents_store_sender_local_progress(
     )
 
     delivery = 100.0 / 10_000.0
-    progress = (
-        100.0 * completed_hop_gs_progress(env, 0, env.GS_ID) / 10_000.0
-    )
     assert packet["terminal_outcome"] == "on_time_delivered"
-    assert total_reward == pytest.approx(delivery + progress)
+    assert total_reward == pytest.approx(delivery)
     sender_index = replay.latest_index_by_agent[0]
     assert replay.reward[sender_index, 0] == pytest.approx(
-        delivery + progress, abs=1e-7
+        delivery, abs=1e-7
     )
     for uid in range(1, 16):
         assert replay.reward[replay.latest_index_by_agent[uid], 0] == pytest.approx(

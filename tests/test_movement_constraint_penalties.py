@@ -92,10 +92,10 @@ class MovementConstraintPenaltyTest(unittest.TestCase):
             }]
         result = movement_constraint_penalties(self.env)
         self.assertEqual(result["com_range_sample_count"], 2)
-        self.assertAlmostEqual(result["com_range_penalty_sum"], 0.525)
-        self.assertAlmostEqual(result["com_range_penalty_mean"], 0.2625)
+        self.assertAlmostEqual(result["com_range_penalty_sum"], 1.68)
+        self.assertAlmostEqual(result["com_range_penalty_mean"], 0.84)
         self.assertAlmostEqual(
-            result["com_range_weighted_penalty"], 0.525
+            result["com_range_weighted_penalty"], 0.84
         )
         self.assertEqual(result["com_in_range_pair_count"], 1)
         self.assertEqual(result["com_out_of_range_pair_count"], 1)
@@ -105,14 +105,14 @@ class MovementConstraintPenaltyTest(unittest.TestCase):
             1, sr.x + S2U_COMMUNICATION_RANGE_M, sr.y, sr.z
         )
         boundary = movement_constraint_penalties(self.env)
-        self.assertAlmostEqual(boundary["com_range_penalty_mean"], 0.2875)
+        self.assertAlmostEqual(boundary["com_range_penalty_mean"], 0.88)
 
         self._uav_position(
             1, sr.x + COM_PENALTY_REFERENCE_DISTANCE_M, sr.y, sr.z
         )
         penalty_boundary = movement_constraint_penalties(self.env)
         self.assertAlmostEqual(
-            penalty_boundary["com_range_penalty_mean"], 0.2625
+            penalty_boundary["com_range_penalty_mean"], 0.84
         )
 
     def test_fov_com_pair_contributes_to_both_penalty_types(self):
@@ -155,7 +155,7 @@ class MovementConstraintPenaltyTest(unittest.TestCase):
             5.0, 2.0, 1.0, penalties,
             reward_mode="dinkelbach", task_potential_enabled=False,
         )
-        self.assertAlmostEqual(enabled, 2.3)
+        self.assertAlmostEqual(enabled, 2.6)
         self.assertAlmostEqual(disabled, 3.0)
 
     def test_online_and_replay_reward_apply_com_weight_once_with_c10_switch(self):

@@ -311,7 +311,7 @@ class Simulator:
         self.PL_ug_cache = np.zeros(self.num_UAV, dtype=float)
         self.mobility_params = dict(self.energy_model.mobility_params)
         self.assignment_strategy = "k_km"
-        self.assignment_rounds = 2
+        self.assignment_rounds = 3
         self.fov_com_pair_max_distance_m = FOV_COM_PAIR_MAX_DISTANCE_M
         self.search_coverage_threshold = SEARCH_COVERAGE_THRESHOLD
         self.reserved_search_uav_ids = RESERVED_SEARCH_UAV_IDS
@@ -326,6 +326,8 @@ class Simulator:
         self.pending_assignment_events = []
         self.sr_direct_to_gs = {}
         self.sr_direct_state_history = []
+        self._com_outage_since_by_pair = {}
+        self.com_reassignment_history = []
 
     def configure_method(self, method_spec):
         """Install comparison strategies before any episode reset."""
@@ -349,15 +351,11 @@ class Simulator:
         return uav_ids
 
     # ==================任務分配===========================
-    def assign_tasks(self):
+    def _build_assignment_candidate(self):
         if self.channel.movement_interval_index is None:
             raise RuntimeError(
                 "task assignment requires an initialized movement-interval channel state"
             )
-        previous_roles = {
-            uid: sorted(task["task_type"] for task in self.multi_tasks.get(uid, []))
-            for uid in range(self.num_UAV)
-        }
         service_tasks = [
             task for task in self.task_list if task.task_type in {"FOV", "COM"}
         ]
@@ -379,11 +377,52 @@ class Simulator:
             max_distance_m=self.fov_com_pair_max_distance_m,
             coverage_threshold=self.search_coverage_threshold,
         )
+        return assigner
+
+    def _assigned_com_by_sr(self, assignments=None, snapshot=None):
+        result = {}
+        if assignments is None:
+            for uav_id, entries in self.multi_tasks.items():
+                for task in entries:
+                    if task.get("task_type") == "COM":
+                        result[int(task["target_obj_id"])] = int(uav_id)
+            return result
+        snapshot = list(snapshot if snapshot is not None else self.task_list)
+        for uav_id, entries in assignments.items():
+            for task_index, task_type, _utility in entries:
+                if task_type == "COM":
+                    result[int(snapshot[int(task_index)].target_obj_id)] = int(uav_id)
+        return result
+
+    def _commit_assignment(
+        self,
+        assigner,
+        *,
+        trigger=None,
+        packet_engine=None,
+        assignment_time_seconds=None,
+    ):
+        previous_roles = {
+            uid: sorted(task["task_type"] for task in self.multi_tasks.get(uid, []))
+            for uid in range(self.num_UAV)
+        }
+        previous_com = self._assigned_com_by_sr()
         self.task_list = list(assigner._snapshot_tasks)
         assigner.build_uav_tasks_from_assignment()
+        current_com = self._assigned_com_by_sr()
+        changed_sr_ids = {
+            sr_id
+            for sr_id in set(previous_com) | set(current_com)
+            if previous_com.get(sr_id) != current_com.get(sr_id)
+        }
+        if packet_engine is not None and changed_sr_ids:
+            packet_engine.synchronize_assignment_first_hops(self, changed_sr_ids)
     # ====================更新探索區域=====================
         self.assignment_invocations += 1
         self.last_assignment = assigner
+        triggers = copy.deepcopy(self.pending_assignment_events)
+        if trigger is not None:
+            triggers.append(copy.deepcopy(trigger))
         self.assignment_history.append(
             {
                 "invocation": int(self.assignment_invocations),
@@ -394,11 +433,127 @@ class Simulator:
                     if (current := sorted(task["task_type"] for task in self.multi_tasks[uid]))
                     != previous_roles[uid]
                 ],
-                "triggers": copy.deepcopy(self.pending_assignment_events),
+                "triggers": triggers,
             }
         )
         self.pending_assignment_events = []
+        assignment_time = float(
+            self.current_time
+            if assignment_time_seconds is None
+            else assignment_time_seconds
+        )
+        self._refresh_com_outage_tracking(assignment_time)
         self.last_assignment_metadata = self.assignment_metadata()
+        return changed_sr_ids
+
+    def assign_tasks(self, *, packet_engine=None, assignment_time_seconds=None):
+        if packet_engine is None:
+            packet_engine = getattr(self, "_assignment_packet_engine", None)
+        if assignment_time_seconds is None:
+            assignment_time_seconds = getattr(
+                self, "_assignment_boundary_time_seconds", None
+            )
+        assigner = self._build_assignment_candidate()
+        return self._commit_assignment(
+            assigner,
+            packet_engine=packet_engine,
+            assignment_time_seconds=assignment_time_seconds,
+        )
+
+    def _refresh_com_outage_tracking(self, observation_time_seconds):
+        now = float(observation_time_seconds)
+        active = {}
+        for sr_id, uav_id in self._assigned_com_by_sr().items():
+            pair = (int(sr_id), int(uav_id))
+            if not self.is_s2g_in_range(sr_id) and not self.is_s2u_in_range(
+                sr_id, uav_id
+            ):
+                active[pair] = self._com_outage_since_by_pair.get(pair, now)
+        self._com_outage_since_by_pair = active
+        return dict(active)
+
+    def _candidate_assignment_is_complete(self, assigner):
+        expected = {
+            (task.task_type, int(task.target_obj_id))
+            for task in assigner._snapshot_tasks
+            if task.task_type in {"FOV", "COM"}
+        }
+        assigned = []
+        for entries in assigner.assignments.values():
+            for task_index, task_type, _utility in entries:
+                task = assigner._snapshot_tasks[int(task_index)]
+                assigned.append((task_type, int(task.target_obj_id)))
+        return len(assigned) == len(expected) and set(assigned) == expected
+
+    def _try_sustained_com_reassignment(self, now, *, packet_engine=None):
+        self._refresh_com_outage_tracking(now)
+        threshold_pairs = {
+            pair
+            for pair, since in self._com_outage_since_by_pair.items()
+            if float(now) - float(since) >= 1.0 - 1e-12
+        }
+        if not threshold_pairs:
+            return False
+
+        current = self._assigned_com_by_sr()
+        service_uavs = set(self.get_available_uav_ids())
+        coverage = float(np.asarray(self.visited_bitmap, dtype=bool).mean())
+        if not self._search_phase_over and coverage < self.search_coverage_threshold:
+            service_uavs -= set(self.reserved_search_uav_ids)
+        service_uavs.discard(self.permanent_gs_gateway_uav_id)
+        if not any(
+            any(
+                candidate != old_uav and self.is_s2u_in_range(sr_id, candidate)
+                for candidate in service_uavs
+            )
+            for sr_id, old_uav in threshold_pairs
+        ):
+            return False
+
+        rng_state = copy.deepcopy(self.assignment_rng.bit_generator.state)
+        candidate = self._build_assignment_candidate()
+        candidate_com = self._assigned_com_by_sr(
+            candidate.assignments, candidate._snapshot_tasks
+        )
+        complete = self._candidate_assignment_is_complete(candidate)
+        threshold_improved = any(
+            candidate_com.get(sr_id) is not None
+            and candidate_com.get(sr_id) != old_uav
+            and self.is_s2u_in_range(sr_id, candidate_com[sr_id])
+            for sr_id, old_uav in threshold_pairs
+        )
+        connected_preserved = all(
+            candidate_com.get(sr_id) is not None
+            and self.is_s2u_in_range(sr_id, candidate_com[sr_id])
+            for sr_id, old_uav in current.items()
+            if not self.is_s2g_in_range(sr_id)
+            and self.is_s2u_in_range(sr_id, old_uav)
+        )
+        accepted = bool(complete and threshold_improved and connected_preserved)
+        self.com_reassignment_history.append(
+            {
+                "time_seconds": float(now),
+                "threshold_pairs": [list(pair) for pair in sorted(threshold_pairs)],
+                "complete_assignment": bool(complete),
+                "threshold_pair_reconnected": bool(threshold_improved),
+                "previously_connected_pairs_preserved": bool(connected_preserved),
+                "accepted": accepted,
+            }
+        )
+        if not accepted:
+            self.assignment_rng.bit_generator.state = rng_state
+            return False
+        self._commit_assignment(
+            candidate,
+            trigger={
+                "event": "sustained_com_outage_reassignment",
+                "time_seconds": float(now),
+                "threshold_pairs": [list(pair) for pair in sorted(threshold_pairs)],
+            },
+            packet_engine=packet_engine,
+            assignment_time_seconds=now,
+        )
+        return True
 
     def update_visited_grid(
         self,
@@ -715,6 +870,14 @@ class Simulator:
                 "s2g_if_inclusive_3d_distance_le_100m_else_assigned_s2u"
             ),
             "sr_direct_state_change_reassigns_tasks": False,
+            "sustained_com_outage_reassignment": {
+                "enabled": True,
+                "required_continuous_seconds": 1.0,
+                "s2g_direct_threshold_m": 100.0,
+                "s2u_connectivity_threshold_m": COMMUNICATION_RANGE_M,
+                "position_check_scope": "once_per_one_second_movement_boundary",
+                "full_assignment_trial": True,
+            },
             "com_task_persists_during_direct_s2g": True,
             "sr_direct_to_gs": {
                 str(sr_id): bool(value)
@@ -724,6 +887,9 @@ class Simulator:
                 self.sr_direct_state_history
             ),
             "assignment_history": copy.deepcopy(self.assignment_history),
+            "com_reassignment_history": copy.deepcopy(
+                self.com_reassignment_history
+            ),
             "service_reassignment_pending": bool(self.need_reassign),
             "search_release_reassignment_pending": bool(
                 self.search_release_reassignment_pending
@@ -1025,15 +1191,14 @@ class Simulator:
     def prepare_next_movement_interval(self, next_interval_index):
         """Authoritative non-terminal one-second geometry/channel boundary."""
 
+        packet_engine = getattr(self, "_assignment_packet_engine", None)
+        boundary_time = float(next_interval_index) * float(self.sr_update_seconds)
+        self._assignment_boundary_time_seconds = boundary_time
         self.advance_sr_teams(
-            observation_time_seconds=(
-                float(next_interval_index) * float(self.sr_update_seconds)
-            )
+            observation_time_seconds=boundary_time
         )
         self.update_sr_direct_states(
-            observation_time_seconds=(
-                float(next_interval_index) * float(self.sr_update_seconds)
-            )
+            observation_time_seconds=boundary_time
         )
         self.advance_channel_boundary(next_interval_index)
         assignment_performed = False
@@ -1045,6 +1210,11 @@ class Simulator:
             if released_search:
                 self._validate_search_release_assignment()
             assignment_performed = True
+        else:
+            assignment_performed = self._try_sustained_com_reassignment(
+                boundary_time, packet_engine=packet_engine
+            )
+        self.__dict__.pop("_assignment_boundary_time_seconds", None)
         return assignment_performed
 
     def prepare_channel_routing_slot(self, routing_slot_index):
@@ -1769,6 +1939,8 @@ class Simulator:
 
     # ================隨機GT版本=============================
     def reset_environment(self, scenario_entry=None):
+        self.__dict__.pop("_assignment_boundary_time_seconds", None)
+        self.__dict__.pop("_assignment_packet_engine", None)
         self._invalidate_active_link_capacity_cache(reset_statistics=True)
         self._invalidate_routing_geometry_cache(reset_statistics=True)
         if scenario_entry is not None:
@@ -2013,6 +2185,8 @@ class Simulator:
         self.sr_trajectory = {i: [] for i in range(self.num_SR_team)}
         self.sr_movement_events = {}
         self.sr_direct_state_history = []
+        self._com_outage_since_by_pair = {}
+        self.com_reassignment_history = []
         self.sr_direct_to_gs = {
             int(sr.id): bool(self.is_s2g_in_range(sr.id))
             for sr in self.SR_teams

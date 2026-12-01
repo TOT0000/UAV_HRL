@@ -94,7 +94,7 @@ class RoutingRewardAndStateContractTest(unittest.TestCase):
         self.assertEqual(timely_useful_bits_routing_reward(0.0), 0.0)
         self.assertEqual(timely_useful_bits_routing_reward(50_000.0), 5.0)
         self.assertEqual(timely_useful_bits_routing_reward(150_000.0), 15.0)
-        self.assertTrue(ROUTING_REWARD_CONTRACT_VERSION.endswith("v10"))
+        self.assertTrue(ROUTING_REWARD_CONTRACT_VERSION.endswith("v11"))
 
     def test_completed_hop_progress_is_signed_unclipped_3d_and_uses_frozen_payload(self):
         env = SimpleNamespace(

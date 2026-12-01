@@ -103,7 +103,7 @@ The original TD3 reward is:
 
 r_move = B_complete,Mbit - lambda_EE*E_move,J - P_C9 - P_COM.
 
-lambda_EE uses Mbit/J. B_complete includes timely and late complete GS delivery, including S2G; partial or unfinished packets contribute zero. P_C9 has unit weight. P_COM is twice the mean of max(0,1-380/(d_3D+epsilon)) over currently assigned COM UAV-SR pairs. C10 geometry is still supplied for diagnostics but P_C10 is disabled. Each active penalty is averaged over its own applicable service-pair population; an empty population contributes zero.
+lambda_EE uses Mbit/J. B_complete includes timely and late complete GS delivery, including S2G; partial or unfinished packets contribute zero. P_C9 has unit weight. P_COM is mean(max(0,(d_3D-380 m)/250 m)) over currently assigned COM UAV-SR pairs and has unit weight. C10 geometry is still supplied for diagnostics but P_C10 is disabled. Each active penalty is averaged over its own applicable service-pair population; an empty population contributes zero.
 
 The Safe-DDQN reward for each routing slot is:
 

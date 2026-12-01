@@ -91,7 +91,7 @@ E_move = sum P(v_actual)*delta_t.
 Use the supplied hovering, horizontal movement, and vertical movement reference points to interpret the relationship between velocity and power.
 
 The current TD3 reward is:
-r_move = B_complete,Mbit - lambda_EE*E_move,J - P_C9 - P_COM, where P_COM is twice mean(max(0,1-380/(d_3D+epsilon))) over assigned COM UAV-SR pairs.
+r_move = B_complete,Mbit - lambda_EE*E_move,J - P_C9 - P_COM, where P_COM is mean(max(0,(d_3D-380 m)/250 m)) over assigned COM UAV-SR pairs with unit weight.
 
 B_complete includes both timely and late but completely delivered useful data and is credited upon complete delivery. lambda_EE has units of Mbit/J. Each penalty follows the supplied definition and is averaged over its applicable service pairs.
 

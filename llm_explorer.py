@@ -3264,8 +3264,8 @@ def first_gen_routing_summary(
                 )
             ),
             "aggregation_rule": (
-                "delivery is counted once per slot; sender-local progress is "
-                "summed once per completed U2U/U2G hop"
+                "timely delivery is counted once per slot; completed-hop and "
+                "cross-slot progress are diagnostics only"
             ),
         },
         "service_semantics": {
@@ -3442,6 +3442,17 @@ def build_observable_initial_state(env: Any, packet_engine: Any) -> dict[str, An
         if getattr(sr, "assigned_gt_id", None) is not None
         and int(sr.assigned_gt_id) in known_rois
     }
+    routing_masks = None
+    if hasattr(env, "get_routing_action_mask") and hasattr(
+        packet_engine, "get_gs_reachable_action_masks"
+    ):
+        physical_masks = {
+            uid: np.asarray(env.get_routing_action_mask(uid), dtype=bool)
+            for uid in range(int(env.num_UAV))
+        }
+        routing_masks = packet_engine.get_gs_reachable_action_masks(
+            env, physical_masks
+        )
 
     def safe_tasks(uav_id: int) -> list[dict[str, Any]]:
         result = []
@@ -3466,18 +3477,8 @@ def build_observable_initial_state(env: Any, packet_engine: Any) -> dict[str, An
     def observable_uav(uav_id: int, uav: Any) -> dict[str, Any]:
         tasks = safe_tasks(uav_id)
         legal_actions = None
-        if hasattr(env, "get_routing_action_mask") and hasattr(
-            packet_engine, "get_effective_action_mask"
-        ):
-            physical = np.asarray(
-                env.get_routing_action_mask(uav_id), dtype=bool
-            )
-            effective = np.asarray(
-                packet_engine.get_effective_action_mask(
-                    env, uav_id, physical
-                ),
-                dtype=bool,
-            )
+        if routing_masks is not None:
+            effective = np.asarray(routing_masks[uav_id], dtype=bool)
             legal_actions = [
                 int(action) for action in np.flatnonzero(effective)
             ]
@@ -3982,7 +3983,12 @@ def environment_constants_and_definitions(
             "generation is independent of UAV assignment/connectivity and events "
             "are invisible before generation"
         ),
-        "routing_decision_model": "all UAVs preselect one physically legal next hop at each 0.25 s slot start and hold it for the slot",
+        "routing_decision_model": (
+            "all UAVs preselect one next hop at each 0.25 s slot start and hold "
+            "it for the slot; physical edges must strictly approach the GBS, "
+            "survive HOL receiver locks, and lead through the current directed "
+            "graph to the GBS"
+        ),
         "source_responder_effective_speed_mps": float(sr_speed_mps),
         "routing_selection_strategy": routing_strategy,
         "packet_service_model": "event-time full-packet store-and-forward; completed packets may traverse multiple hops in one slot",
@@ -3997,8 +4003,9 @@ def environment_constants_and_definitions(
             f"Rayleigh power gain updated every {1000.0 * s2g_fading_block_seconds:g} "
             "ms; outside that "
             "range the existing COM binding is retained and S2U is attempted "
-            f"only within {S2U_COMMUNICATION_RANGE_M:g} m. Boundary crossing "
-            "does not trigger task reassignment. An incomplete first hop "
+            f"only within {S2U_COMMUNICATION_RANGE_M:g} m. An indirect SR-COM "
+            "pair continuously beyond the S2U range for one second triggers a "
+            "validated full task-reassignment trial. An incomplete first hop "
             "restarts in full if its endpoint changes"
         ),
         "fading_model": (
@@ -4032,23 +4039,19 @@ def environment_constants_and_definitions(
         ),
         "routing_reward": {
             "formula": (
-                "per sender: slot timely useful bits delivered to GS / 10000 + "
-                "sum of completed U2U/U2G hop useful_bits * "
-                "(sender_distance_to_GS - receiver_distance_to_GS) / 400 / 10000"
+                "per sender: slot timely useful bits delivered to GS / 10000"
             ),
             "unit": "1 reward per decimal 10 kbit",
             "sharing": (
-                "timely delivery is shared by every UAV transition; completed-hop "
-                "progress is stored only for the actual sender; episode total counts "
-                "delivery once per slot plus every sender-local progress event"
+                "timely delivery is shared by every UAV transition and counted "
+                "once per slot in the episode total; hop progress is diagnostic only"
             ),
             "completion_semantics": (
-                "U2U and U2G only, using actual 3-D endpoint positions when the full "
-                "hop completes; late packets retain progress; S2G, S2U, and "
-                "partial hops earn none. Timely S2G delivery still enters the "
-                "shared delivery term"
+                "U2U/U2G completion, cross-slot continuation, and actual 3-D GS "
+                "progress remain recorded but earn no reward. Timely S2G delivery "
+                "still enters the shared delivery term"
             ),
-            "zero_and_bounds": "signed progress is retained without clipping or dynamic normalization",
+            "zero_and_bounds": "completed-hop progress reward is fixed at zero",
         },
         "safe_ddqn": {
             "score": "Q_reward - lambda_cost * Q_cost",
@@ -4260,8 +4263,8 @@ def environment_constants_and_definitions_first_gen(
             ),
             "movement_energy_j": "all UAVs and all movement controllers, including hover",
             "routing_reward_episode_sum": (
-                "global timely-delivery reward counted once per slot plus all "
-                "sender-local completed-hop progress rewards"
+                "global timely-delivery reward counted once per slot; completed-hop "
+                "progress is retained only as diagnostics"
             ),
             "branch_action_counts": "17-entry arrays in action-index order; sender index is WAIT",
             "legal_action_opportunities": "decision-time effective-mask counts, not service counts",

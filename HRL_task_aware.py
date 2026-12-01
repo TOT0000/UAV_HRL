@@ -222,7 +222,7 @@ from llm_state_rule_explorer import (
 )
 
 
-REWARD_STEP_RECORD_SCHEMA_VERSION = "uav-hrl-movement-reward-step-v2"
+REWARD_STEP_RECORD_SCHEMA_VERSION = "uav-hrl-movement-reward-step-v3-linear-com"
 MOVEMENT_CONTROL_INTERVAL = int(round(MOVEMENT_INTERVAL_SECONDS / ROUTING_SLOT_SECONDS))
 if not np.isclose(
     MOVEMENT_CONTROL_INTERVAL * ROUTING_SLOT_SECONDS,
@@ -933,12 +933,9 @@ def _run_routing_slot(
         uid: env.get_routing_action_mask(uid).astype(bool)
         for uid in routing_decision_uav_ids
     }
-    effective_masks = {
-        uid: packet_engine.get_effective_action_mask(
-            env, uid, physical_masks[uid]
-        )
-        for uid in routing_decision_uav_ids
-    }
+    effective_masks = packet_engine.get_gs_reachable_action_masks(
+        env, physical_masks
+    )
 
     physical_states = {
         uid: packet_engine.get_state_ta(
@@ -1203,16 +1200,22 @@ def _run_routing_slot(
             immediate_next_states = None
         else:
             immediate_next_states = {}
+            immediate_next_masks = {}
         if routing_transition_ledger is None and pending_routing_transitions is None:
             backlog_after = _active_backlog(packet_engine)
+            next_physical_masks = {
+                uid: env.get_routing_action_mask(uid).astype(bool)
+                for uid in routing_decision_uav_ids
+            }
+            immediate_next_masks = packet_engine.get_gs_reachable_action_masks(
+                env, next_physical_masks
+            )
             physical_next_states = {
                 uid: packet_engine.get_state_ta(
                     env,
                     uid,
                     backlog_bits=backlog_after,
-                    action_mask=packet_engine.get_effective_action_mask(
-                        env, uid, env.get_routing_action_mask(uid).astype(bool)
-                    ),
+                    action_mask=immediate_next_masks[uid],
                 )
                 for uid in routing_decision_uav_ids
             }
@@ -1248,12 +1251,14 @@ def _run_routing_slot(
                     tag_gt=transition["tag_gt"],
                     agent_id=uid,
                     action_mask=transition["action_mask"],
-                    next_action_mask=transition["action_mask"],
+                    next_action_mask=immediate_next_masks.get(
+                        uid, transition["action_mask"]
+                    ),
                 )
     selected_links = list(slot_result.get("active_links", []))
     return (
         # Movement learning uses every complete GS delivery. Routing uses the
-        # shared timely-delivery term plus sender-local completed-hop progress.
+        # shared timely-delivery term; completed-hop progress is diagnostic only.
         _movement_complete_useful_bits(slot_result),
         float(slot_result["total_routing_reward"]),
         len(next_hops),
@@ -2493,7 +2498,7 @@ def _assert_episode_routing_reward_consistency(
     negative_progress_reward = float(negative_progress_reward)
     completed_uav_hop_count = int(completed_uav_hop_count)
     routing_slot_count = int(routing_slot_count)
-    expected = delivery_reward + progress_reward
+    expected = delivery_reward
     gross_term_sum = (
         abs(delivery_reward)
         + abs(positive_progress_reward)
@@ -2508,6 +2513,11 @@ def _assert_episode_routing_reward_consistency(
             event_term_count + 1,
         ),
     )
+    if not math.isclose(progress_reward, 0.0, rel_tol=0.0, abs_tol=tolerance):
+        raise AssertionError(
+            "delivery-only routing contract received non-zero progress reward: "
+            f"episode={int(episode)}, progress_reward={progress_reward!r}"
+        )
     difference = abs(episode_routing_reward - expected)
     if not math.isclose(
         episode_routing_reward,
@@ -2516,10 +2526,10 @@ def _assert_episode_routing_reward_consistency(
         abs_tol=tolerance,
     ):
         raise AssertionError(
-            "episode routing reward diverged from delivery plus progress: "
+            "episode routing reward diverged from delivery-only contract: "
             f"episode={int(episode)}, "
             f"episode_routing_reward={episode_routing_reward!r}, "
-            f"delivery_plus_progress={expected!r}, "
+            f"expected_delivery_reward={expected!r}, "
             f"delivery_reward={delivery_reward!r}, "
             f"progress_reward={progress_reward!r}, "
             f"positive_progress_reward={positive_progress_reward!r}, "
@@ -4415,7 +4425,11 @@ def train(
             backlog_after = _active_backlog(packet_engine)
             done = interval == config.episode_seconds - 1
             if not done:
-                env.prepare_next_movement_interval(interval + 1)
+                env._assignment_packet_engine = packet_engine
+                try:
+                    env.prepare_next_movement_interval(interval + 1)
+                finally:
+                    env.__dict__.pop("_assignment_packet_engine", None)
             env.update_source_uavs()
             actual_time_seconds = float(interval + 1)
             trajectory_history.append(
