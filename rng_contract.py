@@ -10,7 +10,9 @@ import numpy as np
 import torch
 
 
-RNG_CONTRACT_VERSION = "named-subsystem-streams-v3-independent-s2g-rayleigh"
+RNG_CONTRACT_VERSION = (
+    "named-subsystem-streams-v4-independent-random-assignment-trial"
+)
 
 # These identifiers are persistent compatibility data.  Never renumber an
 # existing stream: append a new identifier when a new stochastic subsystem is
@@ -36,9 +38,11 @@ RNG_STREAM_IDS = MappingProxyType(
         "random_assignment": 40,
         "random_movement": 41,
         "random_routing": 42,
+        "random_assignment_trial": 43,
         "evaluation_random_assignment": 50,
         "evaluation_random_movement": 51,
         "evaluation_random_routing": 52,
+        "evaluation_random_assignment_trial": 53,
         "channel_large_scale_state": 60,
         "channel_small_scale_fading": 61,
         "evaluation_channel_large_scale_state": 62,
@@ -158,6 +162,10 @@ class NamedRNGStreams:
                 "random_assignment": [
                     "random_assignment",
                     "evaluation_random_assignment",
+                ],
+                "random_assignment_trial": [
+                    "random_assignment_trial",
+                    "evaluation_random_assignment_trial",
                 ],
                 "random_movement": [
                     "random_movement",

@@ -132,7 +132,12 @@ class NamedRngIsolationTest(unittest.TestCase):
     def test_random_baseline_streams_are_reproducible_and_mutually_isolated(self):
         first = NamedRNGStreams(818)
         second = NamedRNGStreams(818)
-        for name in ("random_assignment", "random_movement", "random_routing"):
+        for name in (
+            "random_assignment",
+            "random_assignment_trial",
+            "random_movement",
+            "random_routing",
+        ):
             np.testing.assert_array_equal(
                 first.numpy(name).integers(0, 1000, size=12),
                 second.numpy(name).integers(0, 1000, size=12),
@@ -141,6 +146,16 @@ class NamedRngIsolationTest(unittest.TestCase):
         np.testing.assert_array_equal(
             first.numpy("random_movement").integers(0, 1000, size=12),
             second.numpy("random_movement").integers(0, 1000, size=12),
+        )
+        trial_perturbed = NamedRNGStreams(818)
+        trial_perturbed.numpy("random_assignment_trial").random(20)
+        np.testing.assert_array_equal(
+            NamedRNGStreams(818).numpy("random_assignment").integers(
+                0, 1000, size=12
+            ),
+            trial_perturbed.numpy("random_assignment").integers(
+                0, 1000, size=12
+            ),
         )
 
 

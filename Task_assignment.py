@@ -159,8 +159,13 @@ def solve_assignment_with_dummies(
 class UAVAssigner:
     """Build and solve assignment rounds while preserving one environment flow."""
 
-    def __init__(self, env):
+    def __init__(self, env, *, assignment_rng=None):
         self.env = env
+        self.assignment_rng = (
+            getattr(env, "assignment_rng", None)
+            if assignment_rng is None
+            else assignment_rng
+        )
         self.assignments = {}
         self.last_round_problems = []
 
@@ -168,7 +173,7 @@ class UAVAssigner:
         self,
         uav_id_list,
         task_list,
-        K=2,
+        K=3,
         alpha=None,
         beta=None,
         mode="KM",
@@ -531,6 +536,8 @@ class UAVAssigner:
         """Run seeded randomized greedy FOV then COM feasibility-only rounds."""
 
         del coverage_threshold
+        if self.assignment_rng is None:
+            raise RuntimeError("random assignment requires an explicit RNG")
         self.assignments = {int(uid): [] for uid in uav_list}
         self.last_round_problems = []
         rounds = min(max(int(K), 0), 2)
@@ -558,13 +565,13 @@ class UAVAssigner:
             )
             available = set(task_indices)
             rows = list(range(len(uav_ids)))
-            self.env.assignment_rng.shuffle(rows)
+            self.assignment_rng.shuffle(rows)
             for row in rows:
                 choices = [col for col, idx in enumerate(task_indices)
                            if feasible[row, col] and idx in available]
                 if not choices:
                     continue
-                column = int(self.env.assignment_rng.choice(choices))
+                column = int(self.assignment_rng.choice(choices))
                 index = task_indices[column]
                 self.assignments[uav_ids[row]].append((index, task_type, 0.0))
                 available.remove(index)

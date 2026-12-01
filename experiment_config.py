@@ -152,7 +152,7 @@ SEARCH_FRONTIER_EPSILON = 1e-12
 COM_CAPACITY_POTENTIAL_WEIGHT = 0.5
 COM_DISTANCE_POTENTIAL_WEIGHT = 0.5
 ASSIGNMENT_CONTRACT_VERSION = (
-    "service-only-k-km-fov-indirect-com-direct-com-shared-normalization-v4"
+    "service-only-k-km-fov-indirect-com-direct-com-shared-normalization-v5"
 )
 ASSIGNMENT_FLOW_BY_STRATEGY = MappingProxyType(
     {
@@ -167,7 +167,7 @@ ASSIGNMENT_FLOW_BY_STRATEGY = MappingProxyType(
         ),
     }
 )
-METHOD_CONTRACT_VERSION = "centralized-16-uav-deterministic-region-search-v10"
+METHOD_CONTRACT_VERSION = "centralized-16-uav-deterministic-region-search-v11"
 DEFAULT_TRAINING_SEED = 20260817
 FORMAL_TRAINING_EPISODES = 1500
 FORMAL_CHECKPOINT_EPISODE = FORMAL_TRAINING_EPISODES
@@ -1349,6 +1349,14 @@ def comparison_method_configuration(method_spec: MethodSpec) -> dict:
             "continuous_seconds": 1.0,
             "requires_sr_outside_s2g_range": True,
             "requires_sr_com_distance_gt_m": S2U_COMMUNICATION_RANGE_M,
+            "outage_observation_interval_seconds": ROUTING_SLOT_SECONDS,
+            "outage_observation_points": [
+                "after_each_uav_position_substep",
+                "after_each_sr_position_boundary",
+                "after_assignment_commit",
+            ],
+            "trial_interval_seconds": MOVEMENT_INTERVAL_SECONDS,
+            "trial_rng_scope": "independent_named_assignment_trial_stream",
             "trial_scope": "complete_method_assignment",
             "commit_requires_complete_and_connected_candidate": True,
         },

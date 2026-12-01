@@ -1045,7 +1045,9 @@ def build_joint_movement_proposals(
     )
 
 
-def apply_joint_movement_proposals(env, proposals, step_time=1.0):
+def apply_joint_movement_proposals(
+    env, proposals, step_time=1.0, *, observation_time_seconds=None
+):
     if len(proposals) != NUM_UAV:
         raise ValueError(f"expected {NUM_UAV} movement proposals, got {len(proposals)}")
     energies = []
@@ -1062,5 +1064,16 @@ def apply_joint_movement_proposals(env, proposals, step_time=1.0):
         raise AssertionError(
             "permanent GS gateway left its hard 3-D radius after movement: "
             f"distance_m={gateway_distance}"
+        )
+    observe_outage = getattr(env, "observe_com_outage_state", None)
+    if observe_outage is not None:
+        observation_time = float(
+            getattr(env, "current_time", 0.0) + float(step_time)
+            if observation_time_seconds is None
+            else observation_time_seconds
+        )
+        observe_outage(
+            observation_time,
+            observation_source="uav_position_substep",
         )
     return np.asarray(energies, dtype=np.float64)

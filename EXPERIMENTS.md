@@ -471,6 +471,10 @@ indirect SR remains more than 400 m from that UAV for one continuous second,
 the method's complete assignment is trialled at the next movement boundary and
 committed only if all service tasks remain assigned, at least one threshold SR
 is reconnected, and every previously connected indirect SR stays connected.
+The continuity timer is refreshed after every 0.25-second UAV movement and
+again after each one-second SR movement. Random-assignment trials use their own
+seed-derived stream; rejected trials consume that trial draw sequence without
+advancing or rewinding the ordinary assignment stream.
 An incomplete first hop
 restarts from the full packet if its link type or receiver changes, while
 retaining packet identity, deadline, FIFO order, and already-counted violation

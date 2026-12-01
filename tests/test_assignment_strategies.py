@@ -243,6 +243,35 @@ class AssignmentCompatibilityTest(unittest.TestCase):
         selected = [item[0] for value in assignments.values() for item in value]
         self.assertEqual(len(selected), len(set(selected)))
 
+    def test_k_km_default_runs_direct_com_third_round(self):
+        direct_sr = SimpleNamespace(x=90.0, y=0.0)
+        direct_com = Task(0, "COM", direct_sr, 0)
+        problem = AssignmentProblem(
+            uav_ids=(0,),
+            tasks=(direct_com,),
+            original_task_indices=(0,),
+            utility_matrix=np.asarray([[1.0]]),
+            feasible_mask=np.asarray([[True]]),
+            raw_fov_utility=np.zeros((1, 1)),
+            raw_com_utility=np.ones((1, 1)),
+        )
+        env = SimpleNamespace(
+            is_s2g_in_range=lambda sr_id: int(sr_id) == 0
+            and direct_sr.x == 90.0
+        )
+        assigner = UAVAssigner(env)
+
+        with mock.patch.object(assigner, "build_problem", return_value=problem):
+            assignments = assigner.assign_tasks(
+                [0], [direct_com], strategy="k_km"
+            )
+
+        self.assertEqual(len(assigner.last_round_problems), 3)
+        np.testing.assert_array_equal(assigner.last_round_problems[0][1], [[False]])
+        np.testing.assert_array_equal(assigner.last_round_problems[1][1], [[False]])
+        np.testing.assert_array_equal(assigner.last_round_problems[2][1], [[True]])
+        self.assertEqual(assignments[0], [(0, "COM", 1.0)])
+
     def test_k_km_can_assign_com_to_uav_beyond_400m(self):
         env = Simulator(num_UAV=16)
         env.num_GT = 2

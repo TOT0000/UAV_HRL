@@ -130,6 +130,11 @@ class Simulator:
         assignment_stream = (
             "evaluation_random_assignment" if evaluation else "random_assignment"
         )
+        assignment_trial_stream = (
+            "evaluation_random_assignment_trial"
+            if evaluation
+            else "random_assignment_trial"
+        )
         self.environment_rng = (
             rng_streams.numpy(environment_stream)
             if rng_streams is not None
@@ -139,6 +144,11 @@ class Simulator:
             rng_streams.numpy(assignment_stream)
             if rng_streams is not None
             else np.random.default_rng(0)
+        )
+        self.assignment_trial_rng = (
+            rng_streams.numpy(assignment_trial_stream)
+            if rng_streams is not None
+            else np.random.default_rng(1)
         )
         channel_large_scale_stream = (
             "evaluation_channel_large_scale_state"
@@ -327,6 +337,11 @@ class Simulator:
         self.sr_direct_to_gs = {}
         self.sr_direct_state_history = []
         self._com_outage_since_by_pair = {}
+        self._com_outage_observation_count = 0
+        self._com_reassignment_trial_count = 0
+        self._last_com_reassignment_evaluation_time_seconds = None
+        self._last_com_outage_observation_time_seconds = None
+        self._last_com_outage_observation_source = None
         self.com_reassignment_history = []
 
     def configure_method(self, method_spec):
@@ -351,7 +366,7 @@ class Simulator:
         return uav_ids
 
     # ==================任務分配===========================
-    def _build_assignment_candidate(self):
+    def _build_assignment_candidate(self, *, reassignment_trial=False):
         if self.channel.movement_interval_index is None:
             raise RuntimeError(
                 "task assignment requires an initialized movement-interval channel state"
@@ -368,7 +383,14 @@ class Simulator:
         uav_id_list = [
             uav_id for uav_id in self.get_available_uav_ids() if uav_id not in reserved
         ]
-        assigner = UAVAssigner(self)
+        assigner = UAVAssigner(
+            self,
+            assignment_rng=(
+                self.assignment_trial_rng
+                if reassignment_trial
+                else self.assignment_rng
+            ),
+        )
         assigner.assign_tasks(
             uav_id_list,
             service_tasks,
@@ -442,7 +464,10 @@ class Simulator:
             if assignment_time_seconds is None
             else assignment_time_seconds
         )
-        self._refresh_com_outage_tracking(assignment_time)
+        self.observe_com_outage_state(
+            assignment_time,
+            observation_source="assignment_commit",
+        )
         self.last_assignment_metadata = self.assignment_metadata()
         return changed_sr_ids
 
@@ -472,6 +497,34 @@ class Simulator:
         self._com_outage_since_by_pair = active
         return dict(active)
 
+    def observe_com_outage_state(
+        self, observation_time_seconds, *, observation_source
+    ):
+        """Refresh continuous SR-COM outage timers after authoritative motion."""
+
+        now = float(observation_time_seconds)
+        if not np.isfinite(now) or now < 0.0:
+            raise ValueError("COM outage observation time must be finite and non-negative")
+        observation_source = str(observation_source)
+        if observation_source not in {
+            "uav_position_substep",
+            "sr_position_boundary",
+            "assignment_commit",
+        }:
+            raise ValueError(f"unknown COM outage observation source: {observation_source}")
+        self._com_outage_observation_count += 1
+        self._last_com_outage_observation_time_seconds = now
+        self._last_com_outage_observation_source = observation_source
+        return self._refresh_com_outage_tracking(now)
+
+    def _com_outage_pairs_ready_for_trial(self, now):
+        now = float(now)
+        return {
+            pair
+            for pair, since in self._com_outage_since_by_pair.items()
+            if now - float(since) >= 1.0 - 1e-12
+        }
+
     def _candidate_assignment_is_complete(self, assigner):
         expected = {
             (task.task_type, int(task.target_obj_id))
@@ -486,14 +539,21 @@ class Simulator:
         return len(assigned) == len(expected) and set(assigned) == expected
 
     def _try_sustained_com_reassignment(self, now, *, packet_engine=None):
-        self._refresh_com_outage_tracking(now)
-        threshold_pairs = {
-            pair
-            for pair, since in self._com_outage_since_by_pair.items()
-            if float(now) - float(since) >= 1.0 - 1e-12
-        }
+        now = float(now)
+        threshold_pairs = self._com_outage_pairs_ready_for_trial(now)
         if not threshold_pairs:
             return False
+        if (
+            self._last_com_reassignment_evaluation_time_seconds is not None
+            and math.isclose(
+                now,
+                float(self._last_com_reassignment_evaluation_time_seconds),
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            )
+        ):
+            return False
+        self._last_com_reassignment_evaluation_time_seconds = now
 
         current = self._assigned_com_by_sr()
         service_uavs = set(self.get_available_uav_ids())
@@ -510,8 +570,8 @@ class Simulator:
         ):
             return False
 
-        rng_state = copy.deepcopy(self.assignment_rng.bit_generator.state)
-        candidate = self._build_assignment_candidate()
+        self._com_reassignment_trial_count += 1
+        candidate = self._build_assignment_candidate(reassignment_trial=True)
         candidate_com = self._assigned_com_by_sr(
             candidate.assignments, candidate._snapshot_tasks
         )
@@ -541,7 +601,6 @@ class Simulator:
             }
         )
         if not accepted:
-            self.assignment_rng.bit_generator.state = rng_state
             return False
         self._commit_assignment(
             candidate,
@@ -875,8 +934,30 @@ class Simulator:
                 "required_continuous_seconds": 1.0,
                 "s2g_direct_threshold_m": 100.0,
                 "s2u_connectivity_threshold_m": COMMUNICATION_RANGE_M,
-                "position_check_scope": "once_per_one_second_movement_boundary",
+                "outage_observation_interval_seconds": self.dt,
+                "outage_observation_points": [
+                    "after_each_uav_position_substep",
+                    "after_each_sr_position_boundary",
+                    "after_assignment_commit",
+                ],
+                "assignment_trial_interval_seconds": self.sr_update_seconds,
+                "assignment_trial_scope": "at_most_once_per_movement_boundary",
                 "full_assignment_trial": True,
+                "outage_observation_count": int(
+                    self._com_outage_observation_count
+                ),
+                "assignment_trial_count": int(
+                    self._com_reassignment_trial_count
+                ),
+                "last_assignment_trial_evaluation_time_seconds": (
+                    self._last_com_reassignment_evaluation_time_seconds
+                ),
+                "last_outage_observation_time_seconds": (
+                    self._last_com_outage_observation_time_seconds
+                ),
+                "last_outage_observation_source": (
+                    self._last_com_outage_observation_source
+                ),
             },
             "com_task_persists_during_direct_s2g": True,
             "sr_direct_to_gs": {
@@ -1199,6 +1280,10 @@ class Simulator:
         )
         self.update_sr_direct_states(
             observation_time_seconds=boundary_time
+        )
+        self.observe_com_outage_state(
+            boundary_time,
+            observation_source="sr_position_boundary",
         )
         self.advance_channel_boundary(next_interval_index)
         assignment_performed = False
@@ -2186,6 +2271,11 @@ class Simulator:
         self.sr_movement_events = {}
         self.sr_direct_state_history = []
         self._com_outage_since_by_pair = {}
+        self._com_outage_observation_count = 0
+        self._com_reassignment_trial_count = 0
+        self._last_com_reassignment_evaluation_time_seconds = None
+        self._last_com_outage_observation_time_seconds = None
+        self._last_com_outage_observation_source = None
         self.com_reassignment_history = []
         self.sr_direct_to_gs = {
             int(sr.id): bool(self.is_s2g_in_range(sr.id))

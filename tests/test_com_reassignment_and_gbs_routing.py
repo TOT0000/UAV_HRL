@@ -1,3 +1,5 @@
+import copy
+import math
 from types import SimpleNamespace
 from unittest import mock
 
@@ -7,6 +9,11 @@ import pytest
 from Packet_scheduler_v1 import PacketEngine
 from Simulator import Simulator
 from Task_assignment import Task
+from centralized_movement import (
+    apply_joint_movement_proposals,
+    build_velocity_substep_proposals,
+)
+from rng_contract import NamedRNGStreams
 
 
 class _Point:
@@ -145,7 +152,7 @@ def test_assignment_first_hop_change_restarts_partial_packet_without_new_identit
     deadline = packet["deadline_abs"]
     packet["s2u_bits_sent"] = 250.0
     packet["rem_bits"] = 750.0
-    packet["violation_recorded"] = True
+    packet["violation_counted"] = True
 
     env.multi_tasks = {
         0: [],
@@ -156,7 +163,7 @@ def test_assignment_first_hop_change_restarts_partial_packet_without_new_identit
     assert packet["id"] == packet_id
     assert packet["generation_time"] == pytest.approx(2.0)
     assert packet["deadline_abs"] == pytest.approx(deadline)
-    assert packet["violation_recorded"] is True
+    assert packet["violation_counted"] is True
     assert packet["sr_first_hop_receiver"] == 1
     assert packet["s2u_bits_sent"] == 0.0
     assert packet["rem_bits"] == pytest.approx(1_000.0)
@@ -178,6 +185,12 @@ def _reassignment_fixture(*, reconnect=True):
     env._com_outage_since_by_pair = {}
     env.com_reassignment_history = []
     env.assignment_rng = np.random.default_rng(7)
+    env.assignment_trial_rng = np.random.default_rng(8)
+    env._com_outage_observation_count = 0
+    env._com_reassignment_trial_count = 0
+    env._last_com_reassignment_evaluation_time_seconds = None
+    env._last_com_outage_observation_time_seconds = None
+    env._last_com_outage_observation_source = None
     env.visited_bitmap = np.zeros((1, 1), dtype=bool)
     env._search_phase_over = True
     env.search_coverage_threshold = 0.99
@@ -232,10 +245,145 @@ def test_normal_assignment_boundary_defers_outage_trial():
     env.advance_sr_teams = mock.Mock()
     env.update_sr_direct_states = mock.Mock()
     env.advance_channel_boundary = mock.Mock()
+    env.observe_com_outage_state = mock.Mock()
     env.assign_tasks = mock.Mock()
     env._try_sustained_com_reassignment = mock.Mock(return_value=True)
 
     env._assignment_packet_engine = object()
     assert env.prepare_next_movement_interval(4) is True
+    env.observe_com_outage_state.assert_called_once_with(
+        4.0, observation_source="sr_position_boundary"
+    )
     env.assign_tasks.assert_called_once()
     env._try_sustained_com_reassignment.assert_not_called()
+
+
+def _position_update_outage_environment():
+    env = Simulator(num_UAV=16, rng_streams=NamedRNGStreams(701))
+    env.num_GT = 2
+    env.reset_environment()
+    env._search_phase_over = True
+    sr = env.SR_teams[0]
+    sr.assigned_gt_id = 0
+    gs = np.asarray(env.GS_pos, dtype=float)
+    sr.x, sr.y, sr.z = float(gs[0] - 200.0), float(gs[1]), 0.0
+    horizontal = math.sqrt(401.0**2 - 100.0**2)
+    uav = env.uav_dict[1]
+    uav.x_u, uav.y_u, uav.z_u = (
+        float(sr.x + horizontal),
+        float(sr.y),
+        100.0,
+    )
+    env.multi_tasks = {uid: [] for uid in range(env.num_UAV)}
+    env.multi_tasks[1] = [{"task_type": "COM", "target_obj_id": 0}]
+    env._com_outage_since_by_pair = {}
+    env.observe_com_outage_state(0.0, observation_source="assignment_commit")
+    assert env._com_outage_since_by_pair == {(0, 1): 0.0}
+    return env
+
+
+def _apply_uav_substep(env, *, speed, heading, time_seconds):
+    commands = np.zeros((env.num_UAV, 3), dtype=float)
+    commands[1] = [
+        float(speed) * math.cos(float(heading)),
+        float(speed) * math.sin(float(heading)),
+        0.0,
+    ]
+    proposals = build_velocity_substep_proposals(env, commands, 0.25)
+    apply_joint_movement_proposals(
+        env,
+        proposals,
+        step_time=0.25,
+        observation_time_seconds=float(time_seconds),
+    )
+
+
+def test_quarter_second_position_updates_reset_continuous_outage_timer():
+    env = _position_update_outage_environment()
+
+    _apply_uav_substep(env, speed=10.0, heading=math.pi, time_seconds=0.25)
+    assert env._com_outage_since_by_pair == {}
+    _apply_uav_substep(env, speed=0.0, heading=0.0, time_seconds=0.5)
+    _apply_uav_substep(env, speed=0.0, heading=0.0, time_seconds=0.75)
+    _apply_uav_substep(env, speed=10.0, heading=0.0, time_seconds=1.0)
+
+    assert env._com_outage_since_by_pair == {(0, 1): 1.0}
+    for time_seconds in (1.25, 1.5, 1.75):
+        _apply_uav_substep(
+            env, speed=0.0, heading=0.0, time_seconds=time_seconds
+        )
+        assert env._com_outage_pairs_ready_for_trial(time_seconds) == set()
+    _apply_uav_substep(env, speed=0.0, heading=0.0, time_seconds=2.0)
+    assert env._com_outage_pairs_ready_for_trial(2.0) == {(0, 1)}
+    metadata = env.assignment_metadata()["sustained_com_outage_reassignment"]
+    assert metadata["outage_observation_interval_seconds"] == pytest.approx(0.25)
+    assert metadata["assignment_trial_interval_seconds"] == pytest.approx(1.0)
+
+
+def _run_two_rejected_random_trials(seed):
+    env = Simulator(num_UAV=16, rng_streams=NamedRNGStreams(seed))
+    env.num_GT = 2
+    env.reset_environment()
+    env.assignment_strategy = "random_one_to_one"
+    env.assignment_rounds = 2
+    env._search_phase_over = True
+    gt = env.gts[0]
+    gt.is_found = True
+    sr = env.SR_teams[0]
+    sr.assigned_gt_id = 0
+    gs = np.asarray(env.GS_pos, dtype=float)
+    sr.x, sr.y, sr.z = float(gs[0] - 200.0), float(gs[1]), 0.0
+    env.uav_dict[1].x_u, env.uav_dict[1].y_u, env.uav_dict[1].z_u = (
+        float(sr.x + 500.0),
+        float(sr.y),
+        100.0,
+    )
+    env.uav_dict[2].x_u, env.uav_dict[2].y_u, env.uav_dict[2].z_u = (
+        float(sr.x),
+        float(sr.y),
+        100.0,
+    )
+    env.task_list = [
+        Task(0, "FOV", gt, 0),
+        Task(1, "COM", sr, 0),
+    ]
+    env.multi_tasks = {uid: [] for uid in range(env.num_UAV)}
+    env.multi_tasks[1] = [{"task_type": "COM", "target_obj_id": 0}]
+    env._com_outage_since_by_pair = {(0, 1): 0.0}
+    original_assignment = copy.deepcopy(env.multi_tasks)
+    general_before = copy.deepcopy(env.assignment_rng.bit_generator.state)
+    trial_states = [copy.deepcopy(env.assignment_trial_rng.bit_generator.state)]
+    candidates = []
+    original_builder = env._build_assignment_candidate
+
+    def record_candidate(*, reassignment_trial=False):
+        candidate = original_builder(reassignment_trial=reassignment_trial)
+        candidates.append(copy.deepcopy(candidate.assignments))
+        return candidate
+
+    with (
+        mock.patch.object(
+            env, "_build_assignment_candidate", side_effect=record_candidate
+        ),
+        mock.patch.object(
+            env, "_candidate_assignment_is_complete", return_value=False
+        ),
+    ):
+        assert not env._try_sustained_com_reassignment(1.0)
+        trial_states.append(copy.deepcopy(env.assignment_trial_rng.bit_generator.state))
+        assert not env._try_sustained_com_reassignment(2.0)
+        trial_states.append(copy.deepcopy(env.assignment_trial_rng.bit_generator.state))
+
+    assert env.multi_tasks == original_assignment
+    assert env.assignment_rng.bit_generator.state == general_before
+    assert trial_states[0] != trial_states[1]
+    assert trial_states[1] != trial_states[2]
+    return candidates, trial_states
+
+
+def test_rejected_random_trials_advance_only_reproducible_trial_rng():
+    first_candidates, first_states = _run_two_rejected_random_trials(811)
+    second_candidates, second_states = _run_two_rejected_random_trials(811)
+
+    assert first_candidates == second_candidates
+    assert first_states == second_states
