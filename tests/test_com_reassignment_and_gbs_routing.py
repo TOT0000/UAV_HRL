@@ -1,4 +1,5 @@
 import copy
+import json
 import math
 from types import SimpleNamespace
 from unittest import mock
@@ -7,7 +8,11 @@ import numpy as np
 import pytest
 
 import HRL_task_aware as hrl
-from HRL_task_aware import TrainingConfig, train
+from HRL_task_aware import (
+    TrainingConfig,
+    _trajectory_reassignment_histories,
+    train,
+)
 from Packet_scheduler_v1 import PacketEngine
 from Simulator import Simulator
 from Task_assignment import Task
@@ -245,6 +250,66 @@ def test_rejected_outage_trial_keeps_assignment_and_retries_later():
     env._commit_assignment.assert_not_called()
 
 
+def test_rejected_outage_trial_is_exported_once_with_snapshot_index(tmp_path):
+    env, candidate = _reassignment_fixture(reconnect=True)
+    second_sr = SimpleNamespace(id=1)
+    second_com_task = Task(2, "COM", second_sr, 1)
+    env.multi_tasks[0] = [{"task_type": "COM", "target_obj_id": 1}]
+    candidate._snapshot_tasks.append(second_com_task)
+    candidate.assignments.setdefault(3, []).append((2, "COM", 1.0))
+    env.is_s2u_in_range = lambda sr_id, uav_id: (
+        (int(sr_id), int(uav_id)) in {(0, 2), (1, 0)}
+    )
+    env.assignment_strategy = "k_km"
+    env.assignment_invocations = 4
+    env.task_reassignment_trigger_mode = "sustained_com_outage"
+    env._last_full_assignment_time_seconds = 0.0
+    env.assignment_history = []
+    env.performance_reassignment_history = []
+    env.need_reassign = False
+    env.search_release_reassignment_pending = False
+    env.count_found_targets = lambda: 1
+    samples = [{"end_time_seconds": float(index + 1)} for index in range(20)]
+    env._performance_reassignment_samples = samples
+    before = env.trajectory_assignment_state()
+
+    env._refresh_com_outage_tracking(0.0)
+    assert not env._try_sustained_com_reassignment(
+        1.0,
+        performance_observation={"status": "complete"},
+    )
+    after = env.trajectory_assignment_state()
+    artifact = {
+        "trajectory_history": [
+            {"actual_time_seconds": 0.0, "assignment_metadata": before},
+            {"actual_time_seconds": 1.0, "assignment_metadata": after},
+        ],
+        **_trajectory_reassignment_histories(env),
+    }
+    output = tmp_path / "trajectory_artifacts.json"
+    output.write_text(json.dumps([artifact]), encoding="utf-8")
+    restored = json.loads(output.read_text(encoding="utf-8"))[0]
+
+    assert restored["trajectory_history"][0]["assignment_metadata"][
+        "latest_com_reassignment_evaluation_index"
+    ] is None
+    assert restored["trajectory_history"][1]["assignment_metadata"][
+        "latest_com_reassignment_evaluation_index"
+    ] == 0
+    attempt = restored["com_reassignment_history"][0]
+    assert attempt == {
+        "time_seconds": 1.0,
+        "threshold_pairs": [[0, 1]],
+        "complete_assignment": True,
+        "threshold_pair_reconnected": True,
+        "previously_connected_pairs_preserved": False,
+        "accepted": False,
+    }
+    assert restored["task_assignment_history"] == []
+    assert env.assignment_invocations == 4
+    assert env._performance_reassignment_samples is samples
+
+
 def test_normal_assignment_boundary_defers_outage_trial():
     env = Simulator.__new__(Simulator)
     env.sr_update_seconds = 1.0
@@ -328,7 +393,9 @@ def test_quarter_second_position_updates_reset_continuous_outage_timer():
     assert metadata["assignment_trial_interval_seconds"] == pytest.approx(1.0)
 
 
-def _run_formal_routing_loop_outage_case(slot_positions):
+def _run_formal_routing_loop_outage_case(
+    slot_positions, *, force_rejected_candidate=False
+):
     environments = []
     boundary_records = []
     observation_times = []
@@ -371,6 +438,8 @@ def _run_formal_routing_loop_outage_case(slot_positions):
         env.observe_com_outage_state(
             0.0, observation_source="assignment_commit"
         )
+        if force_rejected_candidate:
+            env._candidate_assignment_is_complete = lambda _candidate: False
         assert env._com_outage_since_by_pair == {}
 
     apply_count = 0
@@ -403,6 +472,10 @@ def _run_formal_routing_loop_outage_case(slot_positions):
         before = dict(env._com_outage_since_by_pair)
         normal_assignment_pending = bool(env.need_reassign)
         trial_count_before = int(env._com_reassignment_trial_count)
+        assignment_count_before = int(env.assignment_invocations)
+        performance_sample_count_before = len(
+            env._performance_reassignment_samples
+        )
         result = original_next(env, next_interval_index)
         if int(next_interval_index) == 1:
             boundary_records.append(
@@ -411,6 +484,14 @@ def _run_formal_routing_loop_outage_case(slot_positions):
                     "normal_assignment_pending": normal_assignment_pending,
                     "trial_count_delta": int(env._com_reassignment_trial_count)
                     - trial_count_before,
+                    "assignment_count_before": assignment_count_before,
+                    "assignment_count_after": int(env.assignment_invocations),
+                    "performance_sample_count_before": (
+                        performance_sample_count_before
+                    ),
+                    "performance_sample_count_after": len(
+                        env._performance_reassignment_samples
+                    ),
                     "history": copy.deepcopy(env.com_reassignment_history),
                     "result": bool(result),
                 }
@@ -457,7 +538,18 @@ def _run_formal_routing_loop_outage_case(slot_positions):
             new=record_routing_time,
         ),
     ):
-        train(config)
+        if force_rejected_candidate:
+            training_result = train(
+                config,
+                method_spec=hrl.MethodSpec.parse(
+                    "kkm_random_action_random_routing"
+                ),
+                evaluation=True,
+                trajectory_snapshot_times=(1.0,),
+                trajectory_target_uav_id=0,
+            )
+        else:
+            training_result = train(config)
 
     assert len(environments) == 1
     assert len(boundary_records) == 1
@@ -466,11 +558,12 @@ def _run_formal_routing_loop_outage_case(slot_positions):
         routing_times,
         timer_after_substeps,
         boundary_records[0],
+        training_result,
     )
 
 
 def test_formal_routing_loop_starts_outage_at_slot_start_and_trials_at_one_second():
-    observation_times, routing_times, timers, boundary = (
+    observation_times, routing_times, timers, boundary, _result = (
         _run_formal_routing_loop_outage_case(
             [401.0, 401.0, 401.0, 401.0]
         )
@@ -491,8 +584,55 @@ def test_formal_routing_loop_starts_outage_at_slot_start_and_trials_at_one_secon
     assert boundary["history"][-1]["threshold_pairs"] == [[0, 1]]
 
 
+def test_formal_rejected_outage_trial_round_trips_through_trajectory_file(
+    tmp_path,
+):
+    _times, _routing, _timers, boundary, result = (
+        _run_formal_routing_loop_outage_case(
+            [401.0, 401.0, 401.0, 401.0],
+            force_rejected_candidate=True,
+        )
+    )
+    assert boundary["trial_count_delta"] == 1
+    assert boundary["history"][-1]["complete_assignment"] is False
+    assert boundary["history"][-1]["accepted"] is False
+    assert boundary["assignment_count_after"] == boundary[
+        "assignment_count_before"
+    ]
+    assert boundary["performance_sample_count_after"] == boundary[
+        "performance_sample_count_before"
+    ]
+
+    output = tmp_path / "trajectory_artifacts.json"
+    output.write_text(
+        json.dumps(result["trajectory_artifacts"]), encoding="utf-8"
+    )
+    artifact = json.loads(output.read_text(encoding="utf-8"))[0]
+    assert len(artifact["com_reassignment_history"]) == 1
+    assert artifact["com_reassignment_history"][0]["accepted"] is False
+    assert len(artifact["task_assignment_history"]) == boundary[
+        "assignment_count_after"
+    ]
+    state_at_one = next(
+        state
+        for state in artifact["trajectory_history"]
+        if state["actual_time_seconds"] == pytest.approx(1.0)
+    )
+    assert state_at_one["assignment_metadata"][
+        "latest_com_reassignment_evaluation_index"
+    ] == 0
+    terminal_state = artifact["trajectory_history"][-1]
+    terminal_performance_index = terminal_state["assignment_metadata"][
+        "latest_performance_observation_index"
+    ]
+    assert terminal_state["actual_time_seconds"] == pytest.approx(2.0)
+    assert artifact["performance_reassignment_history"][
+        terminal_performance_index
+    ]["time_seconds"] == pytest.approx(2.0)
+
+
 def test_formal_routing_loop_restarts_timer_after_connectivity_recovers():
-    observation_times, routing_times, timers, boundary = (
+    observation_times, routing_times, timers, boundary, _result = (
         _run_formal_routing_loop_outage_case(
             [401.0, 399.0, 401.0, 401.0]
         )

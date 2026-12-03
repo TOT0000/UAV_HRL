@@ -16,8 +16,10 @@ from paper_evaluation import _evaluation_config, _evaluation_config_fingerprint
 from run_experiment import (
     _read_task_reassignment_events,
     _reconcile_task_reassignment_events,
+    _resume_training_episode_observer,
     _restore_resume_task_reassignment_mode,
     _standard_training_episode_observer,
+    _task_reassignment_event_rows,
     _training_config_from_resolved,
 )
 from scenario_manifest import generate_manifest
@@ -520,7 +522,7 @@ def test_evaluation_mode_is_runtime_selectable_for_same_checkpoint_identity():
     )
 
 
-def test_trajectory_snapshots_keep_complete_histories_out_of_each_second():
+def test_terminal_observation_completes_500_seconds_without_reassignment():
     env = Simulator.__new__(Simulator)
     env.uav_dict = {
         0: SimpleNamespace(x_u=1.0, y_u=2.0, z_u=100.0),
@@ -536,31 +538,57 @@ def test_trajectory_snapshots_keep_complete_histories_out_of_each_second():
     env._last_full_assignment_time_seconds = 0.0
     env.assignment_history = []
     env.performance_reassignment_history = []
+    env.com_reassignment_history = []
+    env._performance_reassignment_samples = []
     env.need_reassign = False
     env.search_release_reassignment_pending = False
     env.count_found_targets = lambda: 0
 
-    serialized_sizes = []
-    for second in range(501):
-        env.performance_reassignment_history.append(
-            {"time_seconds": float(second), "status": "complete"}
+    trajectory = [_trajectory_state(env, actual_time_seconds=0.0)]
+    serialized_sizes = [len(json.dumps(trajectory[0], sort_keys=True))]
+    for second in range(1, 501):
+        env.record_reassignment_performance_interval(
+            start_time_seconds=float(second - 1),
+            end_time_seconds=float(second),
+            delivered_useful_bits=(0.0 if second == 500 else 100.0),
+            mobility_energy_j=10.0,
+            deadline_eligible_packets=0,
+            deadline_violated_packets=0,
         )
-        if second % 20 == 0:
-            env.assignment_history.append(
-                {"time_seconds": float(second), "pair_changes": []}
-            )
-            env.assignment_invocations = len(env.assignment_history)
+        if second == 500:
+            env.observe_terminal_reassignment_performance(float(second))
+        else:
+            env._observe_reassignment_performance(float(second))
         state = _trajectory_state(env, actual_time_seconds=float(second))
+        trajectory.append(state)
         metadata = state["assignment_metadata"]
         assert "performance_evaluation_history" not in metadata
         assert "assignment_history" not in metadata
-        assert metadata["latest_performance_observation_index"] == second
+        assert metadata["latest_performance_observation_index"] == second - 1
         serialized_sizes.append(len(json.dumps(state, sort_keys=True)))
 
-    # Only small integer-index growth remains; histories themselves are stored once.
+    assert len(trajectory) == 501
+    assert trajectory[0]["assignment_metadata"][
+        "latest_performance_observation_index"
+    ] is None
+    terminal_index = trajectory[-1]["assignment_metadata"][
+        "latest_performance_observation_index"
+    ]
+    assert terminal_index == 499
+    assert env.performance_reassignment_history[terminal_index][
+        "time_seconds"
+    ] == pytest.approx(500.0)
+    assert env.performance_reassignment_history[-2][
+        "observed_degradation_reasons"
+    ] == []
+    assert env.performance_reassignment_history[-1][
+        "observed_degradation_reasons"
+    ] == ["energy_efficiency_relative_drop"]
+    assert env.assignment_invocations == 1
+    assert env.assignment_history == []
+    # Only small integer-index growth remains; histories are stored separately.
     assert max(serialized_sizes) - min(serialized_sizes) < 100
-    assert len(env.performance_reassignment_history) == 501
-    assert len(env.assignment_history) == 26
+    assert len(env.performance_reassignment_history) == 500
 
 
 def _episode_with_assignment_events(episode, invocations):
@@ -627,4 +655,100 @@ def test_training_event_jsonl_is_atomic_deduplicated_and_resume_reconciled(
         (1, 1),
         (1, 2),
         (2, 1),
+    ]
+
+
+def test_training_event_jsonl_appends_and_recovers_interrupted_episode_tails(
+    tmp_path,
+):
+    method = MethodSpec.parse("td3_dinkelbach")
+    append_dir = tmp_path / "append"
+    observer = _standard_training_episode_observer(append_dir, method)
+    observer(_episode_with_assignment_events(1, [1, 2]))
+    with mock.patch(
+        "run_experiment._read_task_reassignment_events",
+        side_effect=AssertionError("sequential append read the old JSONL"),
+    ):
+        observer(_episode_with_assignment_events(2, [1]))
+    assert [
+        (row["episode"], row["assignment_invocation"])
+        for row in _read_task_reassignment_events(
+            append_dir / "task_reassignment_events.jsonl"
+        )
+    ] == [(1, 1), (1, 2), (2, 1)]
+
+    half_line_dir = tmp_path / "half-line"
+    half_line_observer = _standard_training_episode_observer(
+        half_line_dir, method
+    )
+    half_line_observer(_episode_with_assignment_events(1, [1]))
+    half_line_path = half_line_dir / "task_reassignment_events.jsonl"
+    with half_line_path.open("ab") as handle:
+        handle.write(b'{"schema_version":"uav-hrl-task')
+    half_line_observer(_episode_with_assignment_events(2, [1, 2]))
+    assert [
+        (row["episode"], row["assignment_invocation"])
+        for row in _read_task_reassignment_events(half_line_path)
+    ] == [(1, 1), (2, 1), (2, 2)]
+
+    partial_dir = tmp_path / "partial-episode"
+    partial_observer = _standard_training_episode_observer(partial_dir, method)
+    partial_observer(_episode_with_assignment_events(1, [1]))
+    partial_path = partial_dir / "task_reassignment_events.jsonl"
+    partial_row = _task_reassignment_event_rows(
+        _episode_with_assignment_events(2, [1])
+    )[0]
+    with partial_path.open("a", encoding="utf-8", newline="") as handle:
+        handle.write(json.dumps(partial_row) + "\n")
+    partial_observer(_episode_with_assignment_events(2, [1, 2, 3]))
+    assert [
+        (row["episode"], row["assignment_invocation"])
+        for row in _read_task_reassignment_events(partial_path)
+    ] == [(1, 1), (2, 1), (2, 2), (2, 3)]
+
+
+def test_resume_failure_preserves_events_then_success_reconciles_idempotently(
+    tmp_path,
+):
+    method = MethodSpec.parse("td3_dinkelbach")
+    observer = _standard_training_episode_observer(tmp_path, method)
+    for episode in range(1, 76):
+        observer(_episode_with_assignment_events(episode, [1]))
+    path = tmp_path / "task_reassignment_events.jsonl"
+    original = path.read_bytes()
+    plan = SimpleNamespace(resume_episode=50)
+
+    with mock.patch(
+        "run_experiment.execute_resume_reconciliation",
+        side_effect=RuntimeError("deliberate checkpoint restoration failure"),
+    ) as execute:
+        with pytest.raises(RuntimeError, match="deliberate checkpoint"):
+            execute(plan)
+    assert path.read_bytes() == original
+
+    with mock.patch(
+        "run_experiment.execute_resume_reconciliation",
+        return_value={"resume_episode": 50},
+    ) as execute:
+        result = execute(plan)
+    assert result == {"resume_episode": 50}
+    assert path.read_bytes() == original
+
+    resume_observer = _resume_training_episode_observer(tmp_path, method, 50)
+    resume_observer(_episode_with_assignment_events(51, [1, 2]))
+    assert max(
+        row["episode"] for row in _read_task_reassignment_events(path)
+    ) == 51
+    with mock.patch(
+        "run_experiment.execute_resume_reconciliation",
+        return_value={"resume_episode": 50},
+    ) as execute:
+        execute(plan)
+    retry_observer = _resume_training_episode_observer(tmp_path, method, 50)
+    retry_observer(_episode_with_assignment_events(51, [1, 2]))
+    rows = _read_task_reassignment_events(path)
+    assert [(row["episode"], row["assignment_invocation"]) for row in rows[-3:]] == [
+        (50, 1),
+        (51, 1),
+        (51, 2),
     ]

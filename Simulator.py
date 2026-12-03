@@ -783,6 +783,17 @@ class Simulator:
         self.performance_reassignment_history.append(copy.deepcopy(evaluation))
         return evaluation
 
+    def observe_terminal_reassignment_performance(self, now):
+        """Record the terminal boundary without evaluating reassignment policy.
+
+        The final interval's delivery, energy, and deadline counters have already
+        been recorded when this is called.  Keeping this separate from
+        ``prepare_next_movement_interval`` prevents the terminal boundary from
+        moving entities, advancing the channel, or applying a reassignment.
+        """
+
+        return self._observe_reassignment_performance(float(now))
+
     def _performance_trigger_from_observation(self, observation):
         """Apply the selected trigger policy to a recorded observation."""
 
@@ -1967,6 +1978,11 @@ class Simulator:
             "latest_performance_observation_index": (
                 len(self.performance_reassignment_history) - 1
                 if self.performance_reassignment_history
+                else None
+            ),
+            "latest_com_reassignment_evaluation_index": (
+                len(self.com_reassignment_history) - 1
+                if self.com_reassignment_history
                 else None
             ),
             "discovered_roi_count": int(self.count_found_targets()),

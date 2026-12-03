@@ -829,6 +829,20 @@ def _trajectory_state(
     }
 
 
+def _trajectory_reassignment_histories(env):
+    """Return each episode-wide reassignment history exactly once."""
+
+    return {
+        "performance_reassignment_history": copy.deepcopy(
+            env.performance_reassignment_history
+        ),
+        "task_assignment_history": copy.deepcopy(env.assignment_history),
+        "com_reassignment_history": copy.deepcopy(
+            env.com_reassignment_history
+        ),
+    }
+
+
 def _routing_transition_done(episode_done, next_hol):
     """All UAVs decide every slot, so only episode termination cuts bootstrap."""
 
@@ -4469,7 +4483,14 @@ def train(
                     "violated_packets"
                 ],
             )
-            if not done:
+            if done:
+                # Observe the final interval after all of its counters are
+                # complete, without advancing geometry/channel state or
+                # applying a reassignment beyond the episode horizon.
+                env.observe_terminal_reassignment_performance(
+                    float(interval + 1)
+                )
+            else:
                 env._assignment_packet_engine = packet_engine
                 try:
                     env.prepare_next_movement_interval(interval + 1)
@@ -5092,7 +5113,7 @@ def train(
             trajectory_artifacts.append(
                 {
                     "schema_version": (
-                        "uav-hrl-trajectory-artifact-v3-compact-assignment-history"
+                        "uav-hrl-trajectory-artifact-v4-reassignment-attempts-terminal-observation"
                     ),
                     "scenario_id": scenario_id,
                     "environment_width_m": int(env.env_width),
@@ -5106,12 +5127,7 @@ def train(
                     "target_uav_id": int(trajectory_target_uav_id),
                     "snapshots": episode_snapshots,
                     "trajectory_history": trajectory_history,
-                    "performance_reassignment_history": copy.deepcopy(
-                        env.performance_reassignment_history
-                    ),
-                    "task_assignment_history": copy.deepcopy(
-                        env.assignment_history
-                    ),
+                    **_trajectory_reassignment_histories(env),
                     "uav_paths": {
                         str(uav_id): [
                             {
@@ -5396,6 +5412,9 @@ def train(
                 ),
                 "performance_reassignment_history": copy.deepcopy(
                     env.performance_reassignment_history
+                ),
+                "com_reassignment_history": copy.deepcopy(
+                    env.com_reassignment_history
                 ),
                 "sr_movement_diagnostics": sr_episode_summary,
                 "sr_movement_events": copy.deepcopy(env.sr_movement_events),

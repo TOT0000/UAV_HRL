@@ -301,6 +301,56 @@ def _read_task_reassignment_events(path):
     return rows
 
 
+def _task_reassignment_event_tail(path):
+    """Inspect only the final JSONL record for the sequential append path."""
+
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        return {"ends_with_newline": True, "last_row": None}
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        end = handle.tell()
+        handle.seek(end - 1)
+        ends_with_newline = handle.read(1) == b"\n"
+        position = end
+        chunks = []
+        newline_count = 0
+        while position > 0 and newline_count < 2:
+            size = min(8192, position)
+            position -= size
+            handle.seek(position)
+            chunk = handle.read(size)
+            chunks.append(chunk)
+            newline_count += chunk.count(b"\n")
+        tail = b"".join(reversed(chunks)).rstrip(b"\r\n")
+    if not tail:
+        return {
+            "ends_with_newline": bool(ends_with_newline),
+            "last_row": None,
+        }
+    line = tail.rsplit(b"\n", 1)[-1].rstrip(b"\r")
+    try:
+        row = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        if ends_with_newline:
+            raise RuntimeError(
+                "task reassignment events contain an invalid completed tail row"
+            )
+        row = None
+    if row is not None and (
+        not isinstance(row, dict)
+        or row.get("schema_version")
+        != TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION
+        or not isinstance(row.get("episode"), int)
+        or not isinstance(row.get("assignment_invocation"), int)
+    ):
+        raise RuntimeError("task reassignment events contain an invalid tail row")
+    return {
+        "ends_with_newline": bool(ends_with_newline),
+        "last_row": row,
+    }
+
+
 def _task_reassignment_event_rows(episode_row):
     episode = int(episode_row["episode"])
     scenario_id = episode_row.get("scenario_id")
@@ -332,24 +382,24 @@ def _task_reassignment_event_rows(episode_row):
     return rows
 
 
-def _write_task_reassignment_events(run_dir, episode_row):
-    """Atomically commit exactly one canonical set of events per episode."""
-
-    path = Path(run_dir) / TASK_REASSIGNMENT_EVENT_FILENAME
-    episode = int(episode_row["episode"])
-    existing = _read_task_reassignment_events(path)
-    retained = [row for row in existing if int(row["episode"]) != episode]
-    new_rows = _task_reassignment_event_rows(episode_row)
-    rows = sorted(
-        [*retained, *new_rows],
-        key=lambda row: (int(row["episode"]), int(row["event_index"])),
-    )
+def _validate_task_reassignment_event_identities(rows):
     seen = set()
     for row in rows:
         key = (int(row["episode"]), int(row["assignment_invocation"]))
         if key in seen:
             raise RuntimeError(f"duplicate task reassignment event: {key}")
         seen.add(key)
+
+
+def _replace_task_reassignment_events(path, rows):
+    """Atomically replace an exceptional rollback/rerun/recovery result."""
+
+    path = Path(path)
+    rows = sorted(
+        rows,
+        key=lambda row: (int(row["episode"]), int(row["event_index"])),
+    )
+    _validate_task_reassignment_event_identities(rows)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".jsonl.tmp")
     temporary.write_text(
@@ -360,6 +410,41 @@ def _write_task_reassignment_events(run_dir, episode_row):
         encoding="utf-8",
     )
     temporary.replace(path)
+
+
+def _write_task_reassignment_events(run_dir, episode_row):
+    """Append a new episode, repairing only reruns or interrupted tails."""
+
+    path = Path(run_dir) / TASK_REASSIGNMENT_EVENT_FILENAME
+    episode = int(episode_row["episode"])
+    new_rows = _task_reassignment_event_rows(episode_row)
+    _validate_task_reassignment_event_identities(new_rows)
+    tail = _task_reassignment_event_tail(path)
+    last_row = tail["last_row"]
+    can_append = (
+        tail["ends_with_newline"]
+        and (last_row is None or int(last_row["episode"]) < episode)
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if can_append:
+        if not new_rows:
+            return
+        with path.open("a", encoding="utf-8", newline="") as handle:
+            handle.write(
+                "".join(
+                    json.dumps(row, ensure_ascii=False, allow_nan=False)
+                    + "\n"
+                    for row in new_rows
+                )
+            )
+        return
+
+    # A same/earlier episode or an interrupted final line is exceptional.
+    # Rebuild once from complete rows, remove every current-episode fragment,
+    # then atomically install the canonical episode.
+    existing = _read_task_reassignment_events(path)
+    retained = [row for row in existing if int(row["episode"]) != episode]
+    _replace_task_reassignment_events(path, [*retained, *new_rows])
 
 
 def _reconcile_task_reassignment_events(run_dir, completed_episode_limit):
@@ -373,21 +458,35 @@ def _reconcile_task_reassignment_events(run_dir, completed_episode_limit):
         for row in _read_task_reassignment_events(path)
         if int(row["episode"]) <= int(completed_episode_limit)
     ]
-    temporary = path.with_suffix(".jsonl.tmp")
-    temporary.write_text(
-        "".join(
-            json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
-            for row in rows
-        ),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
+    _replace_task_reassignment_events(path, rows)
 
 
 def _standard_training_episode_observer(run_dir, method):
     downstream = _llm_episode_observer(run_dir, method)
 
     def persist(row):
+        _write_task_reassignment_events(run_dir, row)
+        if downstream is not None:
+            downstream(row)
+
+    return persist
+
+
+def _resume_training_episode_observer(
+    run_dir, method, completed_episode_limit
+):
+    """Lazily align events after checkpoint loading, before the first append."""
+
+    downstream = _llm_episode_observer(run_dir, method)
+    reconciled = False
+
+    def persist(row):
+        nonlocal reconciled
+        if not reconciled:
+            _reconcile_task_reassignment_events(
+                run_dir, completed_episode_limit
+            )
+            reconciled = True
         _write_task_reassignment_events(run_dir, row)
         if downstream is not None:
             downstream(row)
@@ -1722,7 +1821,6 @@ def run_resume(args):
         bool(resolved["training_config"].get("routing_training_diagnostics")),
         plan.resume_episode,
     )
-    _reconcile_task_reassignment_events(run_dir, plan.resume_episode)
     reconciliation = execute_resume_reconciliation(plan)
     if extension_provenance is not None:
         if not active_manifest_path.exists():
@@ -1870,8 +1968,8 @@ def run_resume(args):
             llm_worker_timeout=float(
                 resolved.get("llm_worker_timeout_seconds", 60.0)
             ),
-            episode_observer=_standard_training_episode_observer(
-                run_dir, method
+            episode_observer=_resume_training_episode_observer(
+                run_dir, method, plan.resume_episode
             ),
             rnd_config=resolved.get("rnd_config"),
             checkpoint_episodes=resolved.get("checkpoint_episodes"),
