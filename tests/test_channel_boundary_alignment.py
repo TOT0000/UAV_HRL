@@ -118,7 +118,7 @@ class EpisodeAndBoundaryLifecycleTest(unittest.TestCase):
         observations = []
         original = env.assign_tasks
 
-        def record_assignment():
+        def record_assignment(**kwargs):
             observations.append(
                 (
                     env.channel.movement_interval_index,
@@ -126,7 +126,7 @@ class EpisodeAndBoundaryLifecycleTest(unittest.TestCase):
                     env.channel.s2u_los_state.copy(),
                 )
             )
-            return original()
+            return original(**kwargs)
 
         env.assign_tasks = record_assignment
         self.assertTrue(env.prepare_next_movement_interval(1))

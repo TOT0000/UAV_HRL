@@ -80,6 +80,7 @@ from experiment_config import (
     TASK_REASSIGNMENT_EE_RETAINED_FRACTION,
     TASK_REASSIGNMENT_PERFORMANCE_WINDOW_SECONDS,
     TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION,
+    TASK_REASSIGNMENT_TRIGGER_MODES,
     TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
     TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
     TASK_REASSIGNMENT_VIOLATION_RATE_INCREASE,
@@ -470,6 +471,7 @@ class Simulator:
         assigner,
         *,
         trigger=None,
+        performance_observation=None,
         packet_engine=None,
         assignment_time_seconds=None,
     ):
@@ -543,14 +545,11 @@ class Simulator:
                         }
                     )
                 pair_changes.append(change)
-        performance_windows = next(
-            (
-                copy.deepcopy(item.get("windows"))
-                for item in triggers
-                if item.get("event") == "system_performance_degradation"
-            ),
-            None,
-        )
+        if performance_observation is None:
+            performance_observation = self._performance_window_snapshot(
+                assignment_time
+            )
+        performance_windows = copy.deepcopy(performance_observation)
         self.assignment_history.append(
             {
                 "invocation": int(self.assignment_invocations),
@@ -566,6 +565,11 @@ class Simulator:
                 "triggers": triggers,
                 "trigger_reasons": self._trigger_reason_names(triggers),
                 "performance_windows": performance_windows,
+                "observed_performance_reasons": list(
+                    performance_windows.get(
+                        "observed_degradation_reasons", ()
+                    )
+                ),
                 "pair_changes": pair_changes,
             }
         )
@@ -585,6 +589,7 @@ class Simulator:
         packet_engine=None,
         assignment_time_seconds=None,
         trigger=None,
+        performance_observation=None,
     ):
         if packet_engine is None:
             packet_engine = getattr(self, "_assignment_packet_engine", None)
@@ -596,6 +601,7 @@ class Simulator:
         return self._commit_assignment(
             assigner,
             trigger=trigger,
+            performance_observation=performance_observation,
             packet_engine=packet_engine,
             assignment_time_seconds=assignment_time_seconds,
         )
@@ -652,14 +658,6 @@ class Simulator:
     ):
         """Record one authoritative one-second system-performance slice."""
 
-        if getattr(
-            self,
-            "task_reassignment_trigger_mode",
-            DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
-        ) != (
-            TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
-        ):
-            return
         start = float(start_time_seconds)
         end = float(end_time_seconds)
         if not math.isclose(end - start, 1.0, rel_tol=0.0, abs_tol=1e-12):
@@ -711,43 +709,20 @@ class Simulator:
             ),
         }
 
-    def _performance_reassignment_trigger(self, now):
-        """Evaluate the two adjacent sliding windows at one second boundary."""
-
-        if getattr(
-            self,
-            "task_reassignment_trigger_mode",
-            DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
-        ) != (
-            TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
-        ):
-            return None
-        window_seconds = int(TASK_REASSIGNMENT_PERFORMANCE_WINDOW_SECONDS)
-        required = 2 * window_seconds
-        samples_so_far = getattr(self, "_performance_reassignment_samples", [])
-        if len(samples_so_far) < required:
-            return None
-        samples = samples_so_far[-required:]
-        if not math.isclose(
-            float(samples[-1]["end_time_seconds"]),
-            float(now),
-            rel_tol=0.0,
-            abs_tol=1e-12,
-        ):
-            raise RuntimeError("performance evaluation is not aligned to boundary time")
-        previous = self._summarize_performance_window(samples[:window_seconds])
-        recent = self._summarize_performance_window(samples[window_seconds:])
+    @staticmethod
+    def _performance_degradation_reasons(previous, recent):
         reasons = []
         previous_ee = previous["energy_efficiency_bits_per_j"]
         recent_ee = recent["energy_efficiency_bits_per_j"]
-        if (
-            previous_ee is not None
-            and recent_ee is not None
-            and previous_ee > 0.0
-            and recent_ee
-            <= TASK_REASSIGNMENT_EE_RETAINED_FRACTION * previous_ee
-        ):
-            reasons.append("energy_efficiency_relative_drop")
+        if previous_ee is not None and recent_ee is not None and previous_ee > 0.0:
+            threshold = TASK_REASSIGNMENT_EE_RETAINED_FRACTION * previous_ee
+            if recent_ee < threshold or math.isclose(
+                recent_ee,
+                threshold,
+                rel_tol=1e-12,
+                abs_tol=1e-15,
+            ):
+                reasons.append("energy_efficiency_relative_drop")
         previous_violation = previous["delay_violation_rate"]
         recent_violation = recent["delay_violation_rate"]
         if (
@@ -757,19 +732,91 @@ class Simulator:
             >= TASK_REASSIGNMENT_VIOLATION_RATE_INCREASE - 1e-12
         ):
             reasons.append("delay_violation_rate_increase")
+        return reasons
+
+    def _performance_window_snapshot(self, now):
+        """Describe the current adjacent windows without changing trigger state."""
+
+        now = float(now)
+        window_seconds = int(TASK_REASSIGNMENT_PERFORMANCE_WINDOW_SECONDS)
+        required = 2 * window_seconds
+        samples_so_far = getattr(self, "_performance_reassignment_samples", [])
+        if len(samples_so_far) < required:
+            return {
+                "status": "insufficient_history",
+                "required_seconds": int(required),
+                "available_seconds": int(len(samples_so_far)),
+                "previous": None,
+                "recent": None,
+                "observed_degradation_reasons": [],
+            }
+        samples = samples_so_far[-required:]
+        if not math.isclose(
+            float(samples[-1]["end_time_seconds"]),
+            now,
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            raise RuntimeError("performance evaluation is not aligned to boundary time")
+        previous = self._summarize_performance_window(samples[:window_seconds])
+        recent = self._summarize_performance_window(samples[window_seconds:])
+        reasons = self._performance_degradation_reasons(previous, recent)
+        return {
+            "status": "complete",
+            "required_seconds": int(required),
+            "available_seconds": int(len(samples_so_far)),
+            "previous": previous,
+            "recent": recent,
+            "observed_degradation_reasons": list(reasons),
+        }
+
+    def _observe_reassignment_performance(self, now):
+        """Record one mode-independent performance observation per boundary."""
+
+        snapshot = self._performance_window_snapshot(now)
         evaluation = {
             "time_seconds": float(now),
-            "windows": {"previous": previous, "recent": recent},
-            "reasons": list(reasons),
-            "triggered": bool(reasons),
+            **copy.deepcopy(snapshot),
         }
+        if not hasattr(self, "performance_reassignment_history"):
+            self.performance_reassignment_history = []
         self.performance_reassignment_history.append(copy.deepcopy(evaluation))
-        if not reasons:
+        return evaluation
+
+    def _performance_trigger_from_observation(self, observation):
+        """Apply the selected trigger policy to a recorded observation."""
+
+        if getattr(
+            self,
+            "task_reassignment_trigger_mode",
+            DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+        ) != TASK_REASSIGNMENT_TRIGGER_PERFORMANCE:
+            return None
+        reasons = list(observation.get("observed_degradation_reasons", ()))
+        if observation.get("status") != "complete" or not reasons:
             return None
         return {
             "event": "system_performance_degradation",
-            **evaluation,
+            "time_seconds": float(observation["time_seconds"]),
+            "reasons": reasons,
+            "windows": {
+                key: copy.deepcopy(observation.get(key))
+                for key in (
+                    "status",
+                    "required_seconds",
+                    "available_seconds",
+                    "previous",
+                    "recent",
+                    "observed_degradation_reasons",
+                )
+            },
         }
+
+    def _performance_reassignment_trigger(self, now):
+        """Backward-compatible helper that observes and applies the active policy."""
+
+        observation = self._observe_reassignment_performance(now)
+        return self._performance_trigger_from_observation(observation)
 
     def _candidate_assignment_is_complete(self, assigner):
         expected = {
@@ -784,7 +831,13 @@ class Simulator:
                 assigned.append((task_type, int(task.target_obj_id)))
         return len(assigned) == len(expected) and set(assigned) == expected
 
-    def _try_sustained_com_reassignment(self, now, *, packet_engine=None):
+    def _try_sustained_com_reassignment(
+        self,
+        now,
+        *,
+        packet_engine=None,
+        performance_observation=None,
+    ):
         now = float(now)
         threshold_pairs = self._com_outage_pairs_ready_for_trial(now)
         if not threshold_pairs:
@@ -855,6 +908,7 @@ class Simulator:
                 "time_seconds": float(now),
                 "threshold_pairs": [list(pair) for pair in sorted(threshold_pairs)],
             },
+            performance_observation=performance_observation,
             packet_engine=packet_engine,
             assignment_time_seconds=now,
         )
@@ -1193,6 +1247,14 @@ class Simulator:
                 "default_mode": DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
                 "new_roi_discovery_always_triggers": True,
                 "performance_check_interval_seconds": self.sr_update_seconds,
+                "performance_observation_modes": list(
+                    TASK_REASSIGNMENT_TRIGGER_MODES
+                ),
+                "performance_degradation_trigger_enabled": (
+                    self.task_reassignment_trigger_mode
+                    == TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
+                ),
+                "observed_performance_is_separate_from_trigger_reasons": True,
                 "performance_window_seconds": (
                     TASK_REASSIGNMENT_PERFORMANCE_WINDOW_SECONDS
                 ),
@@ -1213,8 +1275,8 @@ class Simulator:
                 "last_full_assignment_time_seconds": (
                     self._last_full_assignment_time_seconds
                 ),
-                "performance_evaluation_history": copy.deepcopy(
-                    self.performance_reassignment_history
+                "performance_evaluation_count": int(
+                    len(self.performance_reassignment_history)
                 ),
             },
             "sustained_com_outage_reassignment": {
@@ -1576,14 +1638,22 @@ class Simulator:
         )
         self.advance_channel_boundary(next_interval_index)
         assignment_performed = False
-        performance_trigger = self._performance_reassignment_trigger(
+        performance_observation = self._observe_reassignment_performance(
             boundary_time
+        )
+        performance_trigger = self._performance_trigger_from_observation(
+            performance_observation
         )
         if self.need_reassign:
             if performance_trigger is None:
-                self.assign_tasks()
+                self.assign_tasks(
+                    performance_observation=performance_observation
+                )
             else:
-                self.assign_tasks(trigger=performance_trigger)
+                self.assign_tasks(
+                    trigger=performance_trigger,
+                    performance_observation=performance_observation,
+                )
             self.need_reassign = False
             released_search = self.search_release_reassignment_pending
             self.search_release_reassignment_pending = False
@@ -1591,12 +1661,17 @@ class Simulator:
                 self._validate_search_release_assignment()
             assignment_performed = True
         elif performance_trigger is not None:
-            self.assign_tasks(trigger=performance_trigger)
+            self.assign_tasks(
+                trigger=performance_trigger,
+                performance_observation=performance_observation,
+            )
             assignment_performed = True
         else:
             assignment_performed = (
                 self._try_sustained_com_reassignment(
-                    boundary_time, packet_engine=packet_engine
+                    boundary_time,
+                    packet_engine=packet_engine,
+                    performance_observation=performance_observation,
                 )
                 if self.task_reassignment_trigger_mode
                 == TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
@@ -1873,6 +1948,40 @@ class Simulator:
         }
         self._routing_geometry_cache_builds += 1
         return self._routing_geometry_cache
+
+    def trajectory_assignment_state(self):
+        """Return compact assignment state for one trajectory timestamp."""
+
+        pairs = self._assigned_service_pairs()
+        return {
+            "assignment_contract_version": ASSIGNMENT_CONTRACT_VERSION,
+            "strategy": self.assignment_strategy,
+            "invocation": int(self.assignment_invocations),
+            "task_reassignment_trigger_mode": self.task_reassignment_trigger_mode,
+            "last_full_assignment_time_seconds": (
+                self._last_full_assignment_time_seconds
+            ),
+            "latest_assignment_event_index": (
+                len(self.assignment_history) - 1 if self.assignment_history else None
+            ),
+            "latest_performance_observation_index": (
+                len(self.performance_reassignment_history) - 1
+                if self.performance_reassignment_history
+                else None
+            ),
+            "discovered_roi_count": int(self.count_found_targets()),
+            "service_pairs": {
+                task_type: {
+                    str(target_id): int(uav_id)
+                    for target_id, uav_id in sorted(task_pairs.items())
+                }
+                for task_type, task_pairs in pairs.items()
+            },
+            "service_reassignment_pending": bool(self.need_reassign),
+            "search_release_reassignment_pending": bool(
+                self.search_release_reassignment_pending
+            ),
+        }
 
     def routing_geometry_cache_statistics(self):
         return {

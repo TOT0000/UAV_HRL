@@ -28,11 +28,13 @@ from experiment_config import (
     ROI_COUNT_MIN,
     ROUTING_WARMUP_TRANSITIONS,
     TASK_REASSIGNMENT_TRIGGER_MODES,
+    TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
     effective_training_config,
     exploration_schedule_configuration,
     comparison_method_configuration,
     movement_agent_configuration,
     routing_agent_configuration,
+    normalize_task_reassignment_trigger_mode,
 )
 from experiment_paths import run_state_for_exception, write_run_status
 from HRL_task_aware import (
@@ -127,6 +129,10 @@ TRAINING_HISTORY_MANIFEST_HASH_SEMANTICS = (
 TRAINING_MANIFEST_SEGMENTS_SEMANTICS = (
     "unique_episode_to_active_training_manifest_mapping"
 )
+TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION = (
+    "uav-hrl-task-reassignment-events-v1"
+)
+TASK_REASSIGNMENT_EVENT_FILENAME = "task_reassignment_events.jsonl"
 
 
 def _explorer_schema_version(method):
@@ -264,6 +270,129 @@ def _read_llm_training_episode_metrics(path):
             raise RuntimeError("LLM episode metrics contain an invalid row")
         rows.append(row)
     return rows
+
+
+def _read_task_reassignment_events(path):
+    path = Path(path)
+    if not path.is_file():
+        return []
+    rows = []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for line_number, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            if line_number == len(lines):
+                break
+            raise RuntimeError(
+                "task reassignment events contain invalid non-tail JSON at "
+                f"line {line_number}"
+            ) from exc
+        if (
+            not isinstance(row, dict)
+            or row.get("schema_version") != TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION
+            or not isinstance(row.get("episode"), int)
+            or not isinstance(row.get("assignment_invocation"), int)
+        ):
+            raise RuntimeError("task reassignment events contain an invalid row")
+        rows.append(row)
+    return rows
+
+
+def _task_reassignment_event_rows(episode_row):
+    episode = int(episode_row["episode"])
+    scenario_id = episode_row.get("scenario_id")
+    mode = str(episode_row["task_reassignment_trigger_mode"])
+    rows = []
+    for event_index, event in enumerate(
+        episode_row.get("task_assignment_history") or ()
+    ):
+        rows.append(
+            {
+                "schema_version": TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION,
+                "episode": episode,
+                "scenario_id": scenario_id,
+                "task_reassignment_trigger_mode": mode,
+                "event_index": int(event_index),
+                "assignment_invocation": int(event["invocation"]),
+                "time_seconds": float(event["time_seconds"]),
+                "triggers": event.get("triggers", []),
+                "trigger_reasons": event.get("trigger_reasons", []),
+                "performance_windows": event.get("performance_windows"),
+                "observed_performance_reasons": event.get(
+                    "observed_performance_reasons", []
+                ),
+                "pair_changes": event.get("pair_changes", []),
+                "role_changes": event.get("role_changes", []),
+                "discovered_roi_count": int(event["discovered_roi_count"]),
+            }
+        )
+    return rows
+
+
+def _write_task_reassignment_events(run_dir, episode_row):
+    """Atomically commit exactly one canonical set of events per episode."""
+
+    path = Path(run_dir) / TASK_REASSIGNMENT_EVENT_FILENAME
+    episode = int(episode_row["episode"])
+    existing = _read_task_reassignment_events(path)
+    retained = [row for row in existing if int(row["episode"]) != episode]
+    new_rows = _task_reassignment_event_rows(episode_row)
+    rows = sorted(
+        [*retained, *new_rows],
+        key=lambda row: (int(row["episode"]), int(row["event_index"])),
+    )
+    seen = set()
+    for row in rows:
+        key = (int(row["episode"]), int(row["assignment_invocation"]))
+        if key in seen:
+            raise RuntimeError(f"duplicate task reassignment event: {key}")
+        seen.add(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".jsonl.tmp")
+    temporary.write_text(
+        "".join(
+            json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+            for row in rows
+        ),
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def _reconcile_task_reassignment_events(run_dir, completed_episode_limit):
+    """Drop event rows beyond the selected full-resume checkpoint."""
+
+    path = Path(run_dir) / TASK_REASSIGNMENT_EVENT_FILENAME
+    if not path.is_file():
+        return
+    rows = [
+        row
+        for row in _read_task_reassignment_events(path)
+        if int(row["episode"]) <= int(completed_episode_limit)
+    ]
+    temporary = path.with_suffix(".jsonl.tmp")
+    temporary.write_text(
+        "".join(
+            json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+            for row in rows
+        ),
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def _standard_training_episode_observer(run_dir, method):
+    downstream = _llm_episode_observer(run_dir, method)
+
+    def persist(row):
+        _write_task_reassignment_events(run_dir, row)
+        if downstream is not None:
+            downstream(row)
+
+    return persist
 
 
 def _write_llm_training_episode_metrics(
@@ -926,6 +1055,35 @@ def _training_config_from_resolved(resolved, **overrides):
     return TrainingConfig(**values)
 
 
+def _restore_resume_task_reassignment_mode(resolved, requested_mode=None):
+    """Restore the run's actual policy; pre-field runs used sustained outage."""
+
+    training_config = resolved.get("training_config")
+    if not isinstance(training_config, dict):
+        raise RuntimeError("run training configuration is missing")
+    saved = resolved.get("task_reassignment_trigger_mode")
+    if saved is None:
+        saved = training_config.get("task_reassignment_trigger_mode")
+    if saved is None:
+        saved = TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+    saved = normalize_task_reassignment_trigger_mode(saved)
+    requested = (
+        None
+        if requested_mode is None
+        else normalize_task_reassignment_trigger_mode(requested_mode)
+    )
+    if requested is not None and requested != saved:
+        raise RuntimeError(
+            "resume task-reassignment trigger mode conflicts with the saved run: "
+            f"saved={saved}, requested={requested}"
+        )
+    # Upgrade old resolved metadata in memory before constructing TrainingConfig.
+    # This is provenance restoration, not a change to the checkpoint contract.
+    resolved["task_reassignment_trigger_mode"] = saved
+    training_config["task_reassignment_trigger_mode"] = saved
+    return saved
+
+
 def _base_resolved(run_dir, method, manifest, config, values, args, git_sha):
     comparison = comparison_method_configuration(method)
     manifest_segments = initial_training_manifest_segments(
@@ -953,6 +1111,12 @@ def _base_resolved(run_dir, method, manifest, config, values, args, git_sha):
         "task_reassignment_trigger_mode": (
             args.task_reassignment_trigger_mode
         ),
+        "task_reassignment_event_artifact": {
+            "schema_version": TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION,
+            "format": "jsonl",
+            "path": str((run_dir / TASK_REASSIGNMENT_EVENT_FILENAME).resolve()),
+            "episode_commit_semantics": "completed_episode_atomic_replace",
+        },
         "formal_checkpoint_episode": FORMAL_CHECKPOINT_EPISODE,
         "movement_hyperparameters": FORMAL_EXPERIMENT_DEFAULTS["movement_hyperparameters"],
         "effective_movement_agent_configuration": movement_agent_configuration(
@@ -1240,7 +1404,9 @@ def run(args):
                 else None
             ),
             llm_worker_timeout=getattr(args, "llm_worker_timeout", 60.0),
-            episode_observer=_llm_episode_observer(run_dir, method),
+            episode_observer=_standard_training_episode_observer(
+                run_dir, method
+            ),
             rnd_config=resolved.get("rnd_config"),
             checkpoint_episodes=resolved.get("checkpoint_episodes"),
             llm_explorer_model=getattr(
@@ -1309,25 +1475,21 @@ def run_resume(args):
                 f"saved={'on' if saved_guard_enabled else 'off'}, "
                 f"requested={requested_guard}"
             )
-    saved_reassignment_mode = resolved.get(
-        "task_reassignment_trigger_mode",
-        resolved.get("training_config", {}).get(
-            "task_reassignment_trigger_mode",
-            DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
-        ),
+    saved_reassignment_mode = _restore_resume_task_reassignment_mode(
+        resolved,
+        getattr(args, "task_reassignment_trigger_mode", None),
     )
-    requested_reassignment_mode = getattr(
-        args, "task_reassignment_trigger_mode", None
+    resolved.setdefault(
+        "task_reassignment_event_artifact",
+        {
+            "schema_version": TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION,
+            "format": "jsonl",
+            "path": str(
+                (run_dir / TASK_REASSIGNMENT_EVENT_FILENAME).resolve()
+            ),
+            "episode_commit_semantics": "completed_episode_atomic_replace",
+        },
     )
-    if (
-        requested_reassignment_mode is not None
-        and requested_reassignment_mode != saved_reassignment_mode
-    ):
-        raise RuntimeError(
-            "resume task-reassignment trigger mode conflicts with the saved run: "
-            f"saved={saved_reassignment_mode}, "
-            f"requested={requested_reassignment_mode}"
-        )
     explorer_protocol_upgrade = None
     if method.llm_explorer_enabled:
         if method.llm_explorer_first_gen_enabled:
@@ -1560,6 +1722,7 @@ def run_resume(args):
         bool(resolved["training_config"].get("routing_training_diagnostics")),
         plan.resume_episode,
     )
+    _reconcile_task_reassignment_events(run_dir, plan.resume_episode)
     reconciliation = execute_resume_reconciliation(plan)
     if extension_provenance is not None:
         if not active_manifest_path.exists():
@@ -1707,7 +1870,9 @@ def run_resume(args):
             llm_worker_timeout=float(
                 resolved.get("llm_worker_timeout_seconds", 60.0)
             ),
-            episode_observer=_llm_episode_observer(run_dir, method),
+            episode_observer=_standard_training_episode_observer(
+                run_dir, method
+            ),
             rnd_config=resolved.get("rnd_config"),
             checkpoint_episodes=resolved.get("checkpoint_episodes"),
             llm_explorer_model=(

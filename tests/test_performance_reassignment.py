@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest import mock
 
@@ -5,12 +6,20 @@ import pytest
 
 from Packet_scheduler_v1 import PacketEngine
 from Simulator import Simulator
-from HRL_task_aware import TrainingConfig
+from HRL_task_aware import TrainingConfig, _trajectory_state
 from experiment_config import (
+    MethodSpec,
     TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
     TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
 )
-from paper_evaluation import _evaluation_config_fingerprint
+from paper_evaluation import _evaluation_config, _evaluation_config_fingerprint
+from run_experiment import (
+    _read_task_reassignment_events,
+    _reconcile_task_reassignment_events,
+    _restore_resume_task_reassignment_mode,
+    _standard_training_episode_observer,
+    _training_config_from_resolved,
+)
 from scenario_manifest import generate_manifest
 
 
@@ -31,6 +40,7 @@ def _record_seconds(
     previous_violated=0,
     recent_violated=0,
     eligible=100,
+    energy_j=10.0,
 ):
     for second in range(20):
         recent = second >= 10
@@ -38,7 +48,7 @@ def _record_seconds(
             start_time_seconds=second,
             end_time_seconds=second + 1,
             delivered_useful_bits=recent_bits if recent else previous_bits,
-            mobility_energy_j=10.0,
+            mobility_energy_j=energy_j,
             deadline_eligible_packets=eligible,
             deadline_violated_packets=(
                 recent_violated if recent else previous_violated
@@ -118,23 +128,41 @@ def test_same_second_new_roi_and_performance_causes_one_full_assignment():
     env.pending_assignment_events = [
         {"event": "new_roi_discovered", "time_seconds": 20.0, "roi_id": 3}
     ]
+    observation = {
+        "time_seconds": 20.0,
+        "status": "complete",
+        "required_seconds": 20,
+        "available_seconds": 20,
+        "previous": {},
+        "recent": {},
+        "observed_degradation_reasons": [
+            "energy_efficiency_relative_drop"
+        ],
+    }
     trigger = {
         "event": "system_performance_degradation",
         "time_seconds": 20.0,
         "reasons": ["energy_efficiency_relative_drop"],
-        "windows": {"previous": {}, "recent": {}},
     }
     env.advance_sr_teams = mock.Mock()
     env.update_sr_direct_states = mock.Mock()
     env.observe_com_outage_state = mock.Mock()
     env.advance_channel_boundary = mock.Mock()
-    env._performance_reassignment_trigger = mock.Mock(return_value=trigger)
+    env._observe_reassignment_performance = mock.Mock(
+        return_value=observation
+    )
+    env._performance_trigger_from_observation = mock.Mock(
+        return_value=trigger
+    )
     env.assign_tasks = mock.Mock()
     env._try_sustained_com_reassignment = mock.Mock()
 
     assert env.prepare_next_movement_interval(20) is True
 
-    env.assign_tasks.assert_called_once_with(trigger=trigger)
+    env.assign_tasks.assert_called_once_with(
+        trigger=trigger,
+        performance_observation=observation,
+    )
     env._try_sustained_com_reassignment.assert_not_called()
 
 
@@ -148,15 +176,19 @@ def test_new_roi_triggers_during_fresh_twenty_second_accumulation():
         {"event": "new_roi_discovered", "time_seconds": 5.0, "roi_id": 1}
     ]
     env._performance_reassignment_samples = [object()] * 5
+    env.performance_reassignment_history = []
     env.advance_sr_teams = mock.Mock()
     env.update_sr_direct_states = mock.Mock()
     env.observe_com_outage_state = mock.Mock()
     env.advance_channel_boundary = mock.Mock()
-    env._performance_reassignment_trigger = mock.Mock(return_value=None)
     env.assign_tasks = mock.Mock()
 
     assert env.prepare_next_movement_interval(5) is True
-    env.assign_tasks.assert_called_once_with()
+    observation = env.performance_reassignment_history[-1]
+    assert observation["status"] == "insufficient_history"
+    env.assign_tasks.assert_called_once_with(
+        performance_observation=observation
+    )
 
 
 def test_full_assignment_resets_windows_even_when_pairs_do_not_change():
@@ -179,25 +211,27 @@ def test_full_assignment_resets_windows_even_when_pairs_do_not_change():
         _snapshot_tasks=[],
         build_uav_tasks_from_assignment=mock.Mock(),
     )
+    performance_observation = env._observe_reassignment_performance(20.0)
 
     env._commit_assignment(
         assigner,
-        trigger={
-            "event": "system_performance_degradation",
-            "time_seconds": 20.0,
-            "reasons": ["delay_violation_rate_increase"],
-            "windows": {"previous": {}, "recent": {}},
-        },
+        performance_observation=performance_observation,
         assignment_time_seconds=20.0,
     )
 
     assert env._performance_reassignment_samples == []
     assert env._last_full_assignment_time_seconds == pytest.approx(20.0)
     assert env.assignment_history[-1]["pair_changes"] == []
-    assert env.assignment_history[-1]["trigger_reasons"] == [
-        "new_roi_discovered",
-        "delay_violation_rate_increase",
-    ]
+    event = env.assignment_history[-1]
+    assert event["trigger_reasons"] == ["new_roi_discovered"]
+    assert event["performance_windows"]["status"] == "complete"
+    assert event["performance_windows"]["previous"][
+        "start_time_seconds"
+    ] == pytest.approx(0.0)
+    assert event["performance_windows"]["recent"][
+        "end_time_seconds"
+    ] == pytest.approx(20.0)
+    assert event["observed_performance_reasons"] == []
 
 
 def test_legacy_outage_mode_remains_selectable():
@@ -207,16 +241,22 @@ def test_legacy_outage_mode_remains_selectable():
         TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
     )
     env.need_reassign = False
+    env._performance_reassignment_samples = []
+    env.performance_reassignment_history = []
     env.advance_sr_teams = mock.Mock()
     env.update_sr_direct_states = mock.Mock()
     env.observe_com_outage_state = mock.Mock()
     env.advance_channel_boundary = mock.Mock()
-    env._performance_reassignment_trigger = mock.Mock(return_value=None)
     env._try_sustained_com_reassignment = mock.Mock(return_value=True)
     env._assignment_packet_engine = object()
 
     assert env.prepare_next_movement_interval(1) is True
-    env._try_sustained_com_reassignment.assert_called_once()
+    observation = env.performance_reassignment_history[-1]
+    env._try_sustained_com_reassignment.assert_called_once_with(
+        1.0,
+        packet_engine=env._assignment_packet_engine,
+        performance_observation=observation,
+    )
 
 
 def test_assignment_log_records_changed_pairs_and_com_range_status():
@@ -335,3 +375,256 @@ def test_evaluation_fingerprint_distinguishes_trigger_modes_reproducibly():
             TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("recent_bits", "should_trigger"),
+    [
+        (207.0, True),  # exactly 2300/70 J -> 2070/70 J (10 percent)
+        (208.0, False),  # less than a 10 percent decrease
+        (206.0, True),  # more than a 10 percent decrease
+    ],
+)
+def test_energy_efficiency_threshold_handles_floating_boundary(
+    recent_bits, should_trigger
+):
+    env = _performance_env()
+    _record_seconds(
+        env,
+        previous_bits=230.0,
+        recent_bits=recent_bits,
+        energy_j=7.0,
+        eligible=0,
+    )
+
+    trigger = env._performance_reassignment_trigger(20.0)
+
+    assert (trigger is not None) is should_trigger
+    if should_trigger:
+        assert trigger["reasons"] == ["energy_efficiency_relative_drop"]
+
+
+def test_legacy_mode_observes_degradation_without_using_it_as_trigger():
+    env = _performance_env()
+    env.task_reassignment_trigger_mode = (
+        TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+    )
+    _record_seconds(
+        env,
+        previous_bits=100.0,
+        recent_bits=80.0,
+        previous_violated=5,
+        recent_violated=8,
+    )
+
+    observation = env._observe_reassignment_performance(20.0)
+
+    assert observation["status"] == "complete"
+    assert observation["observed_degradation_reasons"] == [
+        "energy_efficiency_relative_drop",
+        "delay_violation_rate_increase",
+    ]
+    assert env._performance_trigger_from_observation(observation) is None
+    assert len(env._performance_reassignment_samples) == 20
+
+
+def test_legacy_mode_assignment_records_observed_windows_separately():
+    env = _performance_env()
+    env.task_reassignment_trigger_mode = (
+        TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+    )
+    env.current_time = 20.0
+    env.active_episode_index = 0
+    env.num_UAV = 1
+    env.multi_tasks = {0: []}
+    env.pending_assignment_events = []
+    env.assignment_invocations = 0
+    env.assignment_history = []
+    env.task_list = []
+    env.count_found_targets = lambda: 0
+    env.observe_com_outage_state = mock.Mock()
+    env.assignment_metadata = mock.Mock(return_value={})
+    _record_seconds(env, previous_bits=100.0, recent_bits=80.0)
+    observation = env._observe_reassignment_performance(20.0)
+
+    env._commit_assignment(
+        SimpleNamespace(
+            _snapshot_tasks=[],
+            build_uav_tasks_from_assignment=mock.Mock(),
+        ),
+        trigger={
+            "event": "sustained_com_outage",
+            "time_seconds": 20.0,
+        },
+        performance_observation=observation,
+        assignment_time_seconds=20.0,
+    )
+
+    event = env.assignment_history[-1]
+    assert event["trigger_reasons"] == ["sustained_com_outage"]
+    assert event["observed_performance_reasons"] == [
+        "energy_efficiency_relative_drop"
+    ]
+    assert event["performance_windows"]["status"] == "complete"
+    assert event["performance_windows"]["previous"][
+        "delivered_useful_bits"
+    ] == pytest.approx(1000.0)
+    assert event["performance_windows"]["recent"][
+        "delivered_useful_bits"
+    ] == pytest.approx(800.0)
+    assert env._performance_reassignment_samples == []
+
+
+def test_pre_field_resume_restores_legacy_mode_and_rejects_only_conflict():
+    legacy = {"training_config": {"total_episodes": 3}}
+
+    assert _restore_resume_task_reassignment_mode(legacy) == (
+        TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+    )
+    assert _training_config_from_resolved(legacy).task_reassignment_trigger_mode == (
+        TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+    )
+    assert _restore_resume_task_reassignment_mode(
+        legacy, TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+    ) == TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+    with pytest.raises(RuntimeError, match="conflicts with the saved run"):
+        _restore_resume_task_reassignment_mode(
+            legacy, TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
+        )
+
+
+def test_evaluation_mode_is_runtime_selectable_for_same_checkpoint_identity():
+    performance = _evaluation_config(
+        10,
+        500,
+        20260817,
+        task_reassignment_trigger_mode=TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
+    )
+    legacy = _evaluation_config(
+        10,
+        500,
+        20260817,
+        task_reassignment_trigger_mode=(
+            TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+        ),
+    )
+
+    assert performance.random_seed == legacy.random_seed == 20260817
+    assert performance.total_episodes == legacy.total_episodes == 10
+    assert performance.episode_seconds == legacy.episode_seconds == 500
+    assert performance.task_reassignment_trigger_mode == (
+        TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
+    )
+    assert legacy.task_reassignment_trigger_mode == (
+        TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+    )
+
+
+def test_trajectory_snapshots_keep_complete_histories_out_of_each_second():
+    env = Simulator.__new__(Simulator)
+    env.uav_dict = {
+        0: SimpleNamespace(x_u=1.0, y_u=2.0, z_u=100.0),
+    }
+    env.multi_tasks = {0: []}
+    env.SR_teams = []
+    env.gts = []
+    env.GS_ID = 1
+    env.GS_pos = (500.0, 500.0, 0.0)
+    env.assignment_strategy = "k_km"
+    env.assignment_invocations = 1
+    env.task_reassignment_trigger_mode = TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
+    env._last_full_assignment_time_seconds = 0.0
+    env.assignment_history = []
+    env.performance_reassignment_history = []
+    env.need_reassign = False
+    env.search_release_reassignment_pending = False
+    env.count_found_targets = lambda: 0
+
+    serialized_sizes = []
+    for second in range(501):
+        env.performance_reassignment_history.append(
+            {"time_seconds": float(second), "status": "complete"}
+        )
+        if second % 20 == 0:
+            env.assignment_history.append(
+                {"time_seconds": float(second), "pair_changes": []}
+            )
+            env.assignment_invocations = len(env.assignment_history)
+        state = _trajectory_state(env, actual_time_seconds=float(second))
+        metadata = state["assignment_metadata"]
+        assert "performance_evaluation_history" not in metadata
+        assert "assignment_history" not in metadata
+        assert metadata["latest_performance_observation_index"] == second
+        serialized_sizes.append(len(json.dumps(state, sort_keys=True)))
+
+    # Only small integer-index growth remains; histories themselves are stored once.
+    assert max(serialized_sizes) - min(serialized_sizes) < 100
+    assert len(env.performance_reassignment_history) == 501
+    assert len(env.assignment_history) == 26
+
+
+def _episode_with_assignment_events(episode, invocations):
+    return {
+        "episode": int(episode),
+        "scenario_id": f"scenario-{episode}",
+        "task_reassignment_trigger_mode": (
+            TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
+        ),
+        "task_assignment_history": [
+            {
+                "invocation": int(invocation),
+                "time_seconds": float(invocation),
+                "discovered_roi_count": 4,
+                "triggers": [
+                    {
+                        "event": "new_roi_discovered",
+                        "time_seconds": float(invocation),
+                    }
+                ],
+                "trigger_reasons": ["new_roi_discovered"],
+                "performance_windows": {
+                    "status": "complete",
+                    "previous": {"start_time_seconds": 0.0},
+                    "recent": {"end_time_seconds": 20.0},
+                },
+                "observed_performance_reasons": [],
+                "pair_changes": [],
+                "role_changes": [],
+            }
+            for invocation in invocations
+        ],
+    }
+
+
+def test_training_event_jsonl_is_atomic_deduplicated_and_resume_reconciled(
+    tmp_path,
+):
+    method = MethodSpec.parse("td3_dinkelbach")
+    observer = _standard_training_episode_observer(tmp_path, method)
+    observer(_episode_with_assignment_events(1, [1, 2]))
+    observer(_episode_with_assignment_events(2, [1]))
+    # Replaying a completed episode replaces its canonical rows, not appends.
+    observer(_episode_with_assignment_events(2, [1]))
+    observer(_episode_with_assignment_events(3, [1, 2, 3]))
+
+    path = tmp_path / "task_reassignment_events.jsonl"
+    before = _read_task_reassignment_events(path)
+    assert [(row["episode"], row["assignment_invocation"]) for row in before] == [
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (3, 1),
+        (3, 2),
+        (3, 3),
+    ]
+    assert before[0]["performance_windows"]["status"] == "complete"
+    assert before[0]["pair_changes"] == []
+
+    _reconcile_task_reassignment_events(tmp_path, 2)
+
+    after = _read_task_reassignment_events(path)
+    assert [(row["episode"], row["assignment_invocation"]) for row in after] == [
+        (1, 1),
+        (1, 2),
+        (2, 1),
+    ]

@@ -233,9 +233,15 @@ def test_sustained_outage_starts_at_assignment_time_and_commits_full_candidate()
 def test_rejected_outage_trial_keeps_assignment_and_retries_later():
     env, _candidate = _reassignment_fixture(reconnect=False)
     original = env._assigned_com_by_sr()
+    samples = [{"end_time_seconds": float(index + 1)} for index in range(20)]
+    env._performance_reassignment_samples = samples
     env._refresh_com_outage_tracking(0.0)
-    assert not env._try_sustained_com_reassignment(1.0)
+    assert not env._try_sustained_com_reassignment(
+        1.0,
+        performance_observation={"status": "complete"},
+    )
     assert env._assigned_com_by_sr() == original
+    assert env._performance_reassignment_samples is samples
     env._commit_assignment.assert_not_called()
 
 

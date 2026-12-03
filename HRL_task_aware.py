@@ -820,7 +820,11 @@ def _trajectory_state(
             "z": float(env.GS_pos[2]),
         },
         "active_links": copy.deepcopy(list(active_links or [])),
-        "assignment_metadata": copy.deepcopy(env.assignment_metadata()),
+        # Keep trajectory samples linear in episode length.  Complete
+        # reassignment/performance histories are stored once at artifact level.
+        "assignment_metadata": copy.deepcopy(
+            env.trajectory_assignment_state()
+        ),
         "sensing_coverage": _sensing_coverage(env, target_uav_id),
     }
 
@@ -5087,6 +5091,9 @@ def train(
         if requested_snapshot_times:
             trajectory_artifacts.append(
                 {
+                    "schema_version": (
+                        "uav-hrl-trajectory-artifact-v3-compact-assignment-history"
+                    ),
                     "scenario_id": scenario_id,
                     "environment_width_m": int(env.env_width),
                     "environment_height_m": int(env.env_height),
@@ -5099,6 +5106,12 @@ def train(
                     "target_uav_id": int(trajectory_target_uav_id),
                     "snapshots": episode_snapshots,
                     "trajectory_history": trajectory_history,
+                    "performance_reassignment_history": copy.deepcopy(
+                        env.performance_reassignment_history
+                    ),
+                    "task_assignment_history": copy.deepcopy(
+                        env.assignment_history
+                    ),
                     "uav_paths": {
                         str(uav_id): [
                             {
@@ -5380,6 +5393,9 @@ def train(
                 ),
                 "task_assignment_history": copy.deepcopy(
                     env.assignment_history
+                ),
+                "performance_reassignment_history": copy.deepcopy(
+                    env.performance_reassignment_history
                 ),
                 "sr_movement_diagnostics": sr_episode_summary,
                 "sr_movement_events": copy.deepcopy(env.sr_movement_events),

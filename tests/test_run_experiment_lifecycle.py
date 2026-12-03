@@ -119,6 +119,7 @@ class SimpleRunnerLifecycleIntegrationTest(unittest.TestCase):
                 self.assertEqual(main(command), 0)
             run_dir = next((output / "td3_dinkelbach").iterdir())
             path = run_dir / "routing_training_diagnostics.jsonl"
+            reassignment_path = run_dir / "task_reassignment_events.jsonl"
             rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(rows), 1)
             row = rows[0]
@@ -139,6 +140,20 @@ class SimpleRunnerLifecycleIntegrationTest(unittest.TestCase):
             self.assertAlmostEqual(
                 row["episode_global_routing_reward"] * 10_000.0,
                 row["episode_timely_useful_bits"],
+            )
+            reassignment_rows = [
+                json.loads(line)
+                for line in reassignment_path.read_text(
+                    encoding="utf-8"
+                ).splitlines()
+            ]
+            self.assertTrue(reassignment_rows)
+            self.assertEqual(
+                {event["episode"] for event in reassignment_rows}, {1}
+            )
+            self.assertEqual(
+                reassignment_rows[0]["performance_windows"]["status"],
+                "insufficient_history",
             )
 
             with mock.patch("HRL_task_aware.ROUTING_REPLAY_CAPACITY", 3):
@@ -164,6 +179,100 @@ class SimpleRunnerLifecycleIntegrationTest(unittest.TestCase):
                 )
                 self.assertGreater(
                     resumed_row["routing_cost_replay_transitions_added"], 3
+                )
+            reassignment_rows = [
+                json.loads(line)
+                for line in reassignment_path.read_text(
+                    encoding="utf-8"
+                ).splitlines()
+            ]
+            self.assertEqual(
+                {event["episode"] for event in reassignment_rows}, {1, 2}
+            )
+            self.assertEqual(
+                len(
+                    {
+                        (event["episode"], event["assignment_invocation"])
+                        for event in reassignment_rows
+                    }
+                ),
+                len(reassignment_rows),
+            )
+
+    def test_pre_trigger_field_run_restores_sustained_mode_on_resume(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "results"
+            self.assertEqual(
+                main(
+                    [
+                        "td3_ratio",
+                        "--episodes",
+                        "1",
+                        "--episode-seconds",
+                        "1",
+                        "--checkpoint-interval",
+                        "1",
+                        "--roi-count",
+                        "2",
+                        "--seed",
+                        "20260817",
+                        "--output-root",
+                        str(output),
+                        "--task-reassignment-trigger-mode",
+                        "sustained_com_outage",
+                    ]
+                ),
+                0,
+            )
+            run_dir = next((output / "td3_ratio").iterdir())
+            resolved_path = run_dir / "resolved_config.json"
+            resolved = json.loads(resolved_path.read_text(encoding="utf-8"))
+            resolved.pop("task_reassignment_trigger_mode")
+            resolved["training_config"].pop(
+                "task_reassignment_trigger_mode"
+            )
+            resolved_path.write_text(
+                json.dumps(resolved, indent=2) + "\n", encoding="utf-8"
+            )
+
+            self.assertEqual(
+                main(["resume", str(run_dir), "--target-episodes", "2"]),
+                0,
+            )
+            restored = json.loads(
+                resolved_path.read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                restored["task_reassignment_trigger_mode"],
+                "sustained_com_outage",
+            )
+            self.assertEqual(
+                restored["training_config"][
+                    "task_reassignment_trigger_mode"
+                ],
+                "sustained_com_outage",
+            )
+            self.assertEqual(
+                main(
+                    [
+                        "resume",
+                        str(run_dir),
+                        "--task-reassignment-trigger-mode",
+                        "sustained_com_outage",
+                    ]
+                ),
+                0,
+            )
+            with self.assertRaisesRegex(
+                RuntimeError, "conflicts with the saved run"
+            ):
+                main(
+                    [
+                        "resume",
+                        str(run_dir),
+                        "--task-reassignment-trigger-mode",
+                        "performance_degradation",
+                    ]
                 )
 
     def test_keyboard_interrupt_marks_new_and_resumed_run_interrupted(self):
@@ -947,11 +1056,30 @@ class SimpleRunnerLifecycleIntegrationTest(unittest.TestCase):
                 "1",
                 "--smoke",
             ]
-            self.assertEqual(main(command), 0)
-            self.assertEqual(main(command), 0)
+            self.assertEqual(
+                main(
+                    command
+                    + [
+                        "--task-reassignment-trigger-mode",
+                        "sustained_com_outage",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                main(
+                    command
+                    + [
+                        "--task-reassignment-trigger-mode",
+                        "performance_degradation",
+                    ]
+                ),
+                0,
+            )
             evaluations = list((run_dir / "evaluation" / "ep_1").iterdir())
             self.assertEqual(len(evaluations), 2)
             self.assertNotEqual(evaluations[0], evaluations[1])
+            evaluation_modes = set()
             for evaluation in evaluations:
                 self.assertTrue((evaluation / "per_episode.csv").is_file())
                 self.assertTrue((evaluation / "per_episode.jsonl").is_file())
@@ -962,6 +1090,13 @@ class SimpleRunnerLifecycleIntegrationTest(unittest.TestCase):
                 )
                 self.assertFalse(evaluation_metadata["formal_evaluation"])
                 self.assertTrue(evaluation_metadata["smoke_evaluation"])
+                evaluation_modes.add(
+                    evaluation_metadata["task_reassignment_trigger_mode"]
+                )
+            self.assertEqual(
+                evaluation_modes,
+                {"sustained_com_outage", "performance_degradation"},
+            )
 
 
 if __name__ == "__main__":
