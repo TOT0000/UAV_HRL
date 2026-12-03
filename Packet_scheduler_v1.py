@@ -340,6 +340,12 @@ class PacketEngine:
         # SR FIFO packets and direct S2G traffic so max-hop cleanup never has
         # to copy or sort the (potentially very large) source backlog.
         self._routing_active_idx = set()
+        # Episode-local canonical QoS deadline population used by the
+        # reassignment trigger.  Records survive packet-pool slot cleanup, so
+        # a window includes packets still at an SR/UAV and terminal packets
+        # exactly once without scanning live queues.
+        self._performance_deadline_records = {}
+        self._performance_deadline_buckets = {}
         self._deadline_index_enabled = bool(self._DEADLINE_INDEX_ENABLED)
         self._reset_deadline_index()
         self._event_service_cache_enabled = bool(
@@ -531,6 +537,33 @@ class PacketEngine:
         deadline_abs = float(deadline_abs)
         if not math.isfinite(deadline_abs):
             raise ValueError("packet deadline must be finite")
+        performance_record = self._performance_deadline_records.get(
+            int(pkt.get("id", -1))
+        )
+        if performance_record is not None:
+            old_bucket_id = int(performance_record["deadline_bucket"])
+            old_bucket = self._performance_deadline_buckets[old_bucket_id]
+            old_bucket["eligible_packets"] -= 1
+            old_bucket["timely_packets"] -= int(
+                bool(performance_record["timely_delivered"])
+            )
+            if not old_bucket["eligible_packets"]:
+                self._performance_deadline_buckets.pop(old_bucket_id)
+            new_bucket_id = int(
+                math.ceil(
+                    deadline_abs
+                    - event_time_tolerance_seconds(deadline_abs, deadline_abs)
+                )
+            )
+            new_bucket = self._performance_deadline_buckets.setdefault(
+                new_bucket_id, {"eligible_packets": 0, "timely_packets": 0}
+            )
+            new_bucket["eligible_packets"] += 1
+            new_bucket["timely_packets"] += int(
+                bool(performance_record["timely_delivered"])
+            )
+            performance_record["deadline_abs"] = deadline_abs
+            performance_record["deadline_bucket"] = new_bucket_id
         pkt["deadline_abs"] = deadline_abs
         if not self._deadline_index_enabled or pkt.get("done", False):
             return
@@ -1177,6 +1210,23 @@ class PacketEngine:
                 self.fov_zero_coverage_packet_count += 1
         if bool(qos_eligible):
             self.eligible_packet_counts[task_type] += 1
+            deadline_abs = float(pkt["deadline_abs"])
+            deadline_bucket = int(
+                math.ceil(
+                    deadline_abs
+                    - event_time_tolerance_seconds(deadline_abs, deadline_abs)
+                )
+            )
+            self._performance_deadline_records[int(pkt["id"])] = {
+                "deadline_abs": deadline_abs,
+                "deadline_bucket": deadline_bucket,
+                "task_type": task_type,
+                "timely_delivered": False,
+            }
+            bucket = self._performance_deadline_buckets.setdefault(
+                deadline_bucket, {"eligible_packets": 0, "timely_packets": 0}
+            )
+            bucket["eligible_packets"] += 1
         self.packet_pool.append(pkt)
         self._active_idx.add(pool_idx)
         self._register_packet_deadline(pkt)
@@ -1645,6 +1695,39 @@ class PacketEngine:
         pkt["locked_receiver_out_of_range_wait_seconds"] = float(
             pkt.get("locked_receiver_out_of_range_wait_seconds", 0.0)
         ) + resolved_wait_seconds
+
+    def deadline_window_qos_counts(self, start_time_seconds, end_time_seconds):
+        """Return canonical eligible/violated counts for deadlines in (start, end]."""
+
+        start = float(start_time_seconds)
+        end = float(end_time_seconds)
+        if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+            raise ValueError("deadline window must have finite increasing bounds")
+        eligible = 0
+        timely = 0
+        rounded_start = int(round(start))
+        rounded_end = int(round(end))
+        if math.isclose(start, rounded_start, rel_tol=0.0, abs_tol=1e-12) and (
+            math.isclose(end, rounded_end, rel_tol=0.0, abs_tol=1e-12)
+        ):
+            for second in range(rounded_start + 1, rounded_end + 1):
+                bucket = self._performance_deadline_buckets.get(second)
+                if bucket is not None:
+                    eligible += int(bucket["eligible_packets"])
+                    timely += int(bucket["timely_packets"])
+        else:
+            # The formal trigger uses integer one-second slices.  Retain an
+            # exact fallback for diagnostic callers with arbitrary bounds.
+            for record in self._performance_deadline_records.values():
+                deadline = float(record["deadline_abs"])
+                tolerance = event_time_tolerance_seconds(deadline, end)
+                if deadline > start + tolerance and deadline <= end + tolerance:
+                    eligible += 1
+                    timely += int(bool(record["timely_delivered"]))
+        return {
+            "eligible_packets": int(eligible),
+            "violated_packets": int(eligible - timely),
+        }
 
     def record_hop_transmission(self, pkt, sender, receiver, bits):
         """Apply partial hop service while keeping the packet at its sender."""
@@ -3044,6 +3127,16 @@ class PacketEngine:
             useful_bits = physical_bits
 
         pkt["complete_gs_delivery_counted"] = True
+        if bool(pkt.get("qos_eligible", False)):
+            record = self._performance_deadline_records.get(int(pkt["id"]))
+            if record is None:
+                raise AssertionError("QoS delivery lacks its deadline record")
+            record["timely_delivered"] = bool(timely)
+            if timely:
+                bucket = self._performance_deadline_buckets[
+                    int(record["deadline_bucket"])
+                ]
+                bucket["timely_packets"] += 1
         pkt["delivered_raw_bits"] = physical_bits
         pkt["delivered_useful_bits"] = useful_bits
         self.total_all_useful_bits += useful_bits
@@ -5418,6 +5511,8 @@ class PacketEngine:
         # 活躍索引
         self._active_idx = set()
         self._routing_active_idx = set()
+        self._performance_deadline_records = {}
+        self._performance_deadline_buckets = {}
         self._reset_deadline_index()
         self._queue_topology_revision += 1
         self._queue_topology_events = [("all", None)]

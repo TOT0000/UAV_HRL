@@ -154,6 +154,36 @@ COM_DISTANCE_POTENTIAL_WEIGHT = 0.5
 ASSIGNMENT_CONTRACT_VERSION = (
     "service-only-k-km-fov-indirect-com-direct-com-shared-normalization-v5"
 )
+TASK_REASSIGNMENT_TRIGGER_PERFORMANCE = "performance_degradation"
+TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE = "sustained_com_outage"
+TASK_REASSIGNMENT_TRIGGER_MODES = (
+    TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
+    TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
+)
+DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE = TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
+TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION = (
+    "new-roi-or-sliding-system-performance-v1"
+)
+TASK_REASSIGNMENT_PERFORMANCE_WINDOW_SECONDS = 10.0
+TASK_REASSIGNMENT_EE_RETAINED_FRACTION = 0.90
+TASK_REASSIGNMENT_VIOLATION_RATE_INCREASE = 0.02
+
+
+def normalize_task_reassignment_trigger_mode(value):
+    mode = str(value).strip().lower().replace("-", "_")
+    aliases = {
+        "performance": TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
+        "system_performance": TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
+        "outage": TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
+        "continuous_outage": TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
+    }
+    mode = aliases.get(mode, mode)
+    if mode not in TASK_REASSIGNMENT_TRIGGER_MODES:
+        raise ValueError(
+            "task reassignment trigger mode must be one of "
+            f"{TASK_REASSIGNMENT_TRIGGER_MODES}, got {value!r}"
+        )
+    return mode
 ASSIGNMENT_FLOW_BY_STRATEGY = MappingProxyType(
     {
         "k_km": (

@@ -30,6 +30,7 @@ from evaluation_selection import (
     validate_fixed_roi_manifest,
 )
 from experiment_config import (
+    DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
     DEFAULT_TRAINING_SEED,
     ENVIRONMENT_HEIGHT_M,
     ENVIRONMENT_WIDTH_M,
@@ -43,7 +44,9 @@ from experiment_config import (
     PRODUCTION_PACKET_INJECTION_CUTOFF_SECONDS,
     PRODUCTION_EPISODE_HORIZON_SECONDS,
     PRODUCTION_TASK_DEADLINE_SECONDS,
+    TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
     comparison_method_configuration,
+    normalize_task_reassignment_trigger_mode,
 )
 from visual_sensing import VISUAL_SENSING_CONTRACT_VERSION, visual_sensing_metadata
 from HRL_task_aware import TrainingConfig, train
@@ -751,7 +754,12 @@ def _no_checkpoint_context(method, evaluation_seed, run_directory):
     }
 
 
-def _evaluation_config(episodes, episode_seconds, seed):
+def _evaluation_config(
+    episodes,
+    episode_seconds,
+    seed,
+    task_reassignment_trigger_mode=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+):
     return TrainingConfig(
         total_episodes=int(episodes),
         mode="custom",
@@ -766,6 +774,7 @@ def _evaluation_config(episodes, episode_seconds, seed):
         random_seed=int(seed),
         collect_packet_outcomes=False,
         packet_outcome_artifact_mode=PACKET_OUTCOME_MODE_STREAMING,
+        task_reassignment_trigger_mode=task_reassignment_trigger_mode,
     )
 
 
@@ -839,7 +848,14 @@ def _manifest_deployment_provenance(manifest):
 
 
 def _evaluation_config_fingerprint(
-    method_id, point, episodes, seed, manifest, *, evaluation_routing_strategy=None
+    method_id,
+    point,
+    episodes,
+    seed,
+    manifest,
+    *,
+    evaluation_routing_strategy=None,
+    task_reassignment_trigger_mode=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
 ):
     deployment = _manifest_deployment_provenance(manifest)
     payload = {
@@ -852,6 +868,14 @@ def _evaluation_config_fingerprint(
         "evaluation_episode_horizon_s": point.get("evaluation_episode_horizon_s"),
         "overrides": point.get("overrides", {}),
     }
+    normalized_reassignment_mode = normalize_task_reassignment_trigger_mode(
+        task_reassignment_trigger_mode
+    )
+    if normalized_reassignment_mode != TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE:
+        # Historical evaluations used the sustained-outage rule before this
+        # field existed.  Preserve that identity while distinguishing the new
+        # performance-triggered runtime.
+        payload["task_reassignment_trigger_mode"] = normalized_reassignment_mode
     if deployment:
         payload.update(
             {
@@ -918,12 +942,18 @@ def run_paper_evaluation(
     collect_search_diagnostics=False,
     routing_loop_diagnostics=None,
     mutual_next_hop_guard=True,
+    task_reassignment_trigger_mode=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
 ):
     from mutual_next_hop_guard import (
         evaluation_routing_strategy_info,
         normalize_mutual_next_hop_guard,
     )
 
+    task_reassignment_trigger_mode = (
+        normalize_task_reassignment_trigger_mode(
+            task_reassignment_trigger_mode
+        )
+    )
     mutual_next_hop_guard = normalize_mutual_next_hop_guard(
         mutual_next_hop_guard
     )
@@ -1130,6 +1160,7 @@ def run_paper_evaluation(
             "evaluation_routing_strategy": evaluation_routing_strategy,
             "mutual_next_hop_guard": evaluation_routing_strategy,
             "mutual_next_hop_guard_enabled": bool(mutual_next_hop_guard),
+            "task_reassignment_trigger_mode": task_reassignment_trigger_mode,
             "evaluation_routing_strategy_version": evaluation_routing_strategy[
                 "strategy_version"
             ],
@@ -1292,6 +1323,7 @@ def run_paper_evaluation(
             context["training_seed"],
             manifest,
             evaluation_routing_strategy=evaluation_routing_strategy,
+            task_reassignment_trigger_mode=task_reassignment_trigger_mode,
         )
         deployment_provenance = _manifest_deployment_provenance(manifest)
         fixed_num_gt = point.get("fixed_num_gt")
@@ -1321,6 +1353,7 @@ def run_paper_evaluation(
                     resolved_episodes,
                     point_seconds,
                     context["training_seed"],
+                    task_reassignment_trigger_mode,
                 ),
                 scenario_manifest=manifest,
                 method_spec=method,
@@ -1384,6 +1417,7 @@ def run_paper_evaluation(
             )
         episode_strategy_fields = {
             "mutual_next_hop_guard_enabled": bool(mutual_next_hop_guard),
+            "task_reassignment_trigger_mode": task_reassignment_trigger_mode,
             "evaluation_routing_strategy_version": evaluation_routing_strategy[
                 "strategy_version"
             ],
@@ -1622,6 +1656,7 @@ def run_paper_evaluation(
                 ),
                 "evaluation_config_fingerprint": evaluation_config_fingerprint,
                 "mutual_next_hop_guard_enabled": bool(mutual_next_hop_guard),
+                "task_reassignment_trigger_mode": task_reassignment_trigger_mode,
                 "evaluation_routing_strategy_version": evaluation_routing_strategy[
                     "strategy_version"
                 ],
@@ -1691,6 +1726,7 @@ def run_paper_evaluation(
                 "evaluation_config_fingerprint": evaluation_config_fingerprint,
                 "evaluation_routing_strategy": evaluation_routing_strategy,
                 "mutual_next_hop_guard_enabled": bool(mutual_next_hop_guard),
+                "task_reassignment_trigger_mode": task_reassignment_trigger_mode,
                 "evaluation_routing_strategy_version": evaluation_routing_strategy[
                     "strategy_version"
                 ],
@@ -1864,6 +1900,7 @@ def run_paper_evaluation(
         "evaluation_routing_strategy": evaluation_routing_strategy,
         "mutual_next_hop_guard": evaluation_routing_strategy,
         "mutual_next_hop_guard_enabled": bool(mutual_next_hop_guard),
+        "task_reassignment_trigger_mode": task_reassignment_trigger_mode,
         "evaluation_routing_strategy_version": evaluation_routing_strategy[
             "strategy_version"
         ],

@@ -21,11 +21,13 @@ from evaluation_metrics import write_evaluation_outputs
 from experiment_config import (
     FORMAL_EXPERIMENT_DEFAULTS,
     FORMAL_CHECKPOINT_EPISODE,
+    DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
     METHOD_REGISTRY,
     MethodSpec,
     ROI_COUNT_MAX,
     ROI_COUNT_MIN,
     ROUTING_WARMUP_TRANSITIONS,
+    TASK_REASSIGNMENT_TRIGGER_MODES,
     effective_training_config,
     exploration_schedule_configuration,
     comparison_method_configuration,
@@ -565,6 +567,12 @@ def _add_training_options(parser):
         help="shared sequential two-node mutual-next-hop guard (default: on)",
     )
     parser.add_argument(
+        "--task-reassignment-trigger-mode",
+        choices=TASK_REASSIGNMENT_TRIGGER_MODES,
+        default=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+        help="full-assignment trigger mode (default: performance_degradation)",
+    )
+    parser.add_argument(
         "--routing-training-diagnostics",
         action="store_true",
         help=(
@@ -666,6 +674,12 @@ def build_parser():
         type=int,
         help="explicitly extend the planned training horizon before exact resume",
     )
+    resume.add_argument(
+        "--task-reassignment-trigger-mode",
+        choices=TASK_REASSIGNMENT_TRIGGER_MODES,
+        default=None,
+        help="optional exact-resume assertion; omission restores the saved mode",
+    )
     resume.add_argument("--record-reward-steps", action="store_true")
     resume.add_argument(
         "--mutual-next-hop-guard",
@@ -696,6 +710,11 @@ def build_parser():
     evaluate.add_argument("--split", choices=("validation", "test"), default="test")
     evaluate.add_argument(
         "--mutual-next-hop-guard", choices=("on", "off"), default="on"
+    )
+    evaluate.add_argument(
+        "--task-reassignment-trigger-mode",
+        choices=TASK_REASSIGNMENT_TRIGGER_MODES,
+        default=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
     )
     evaluate.add_argument("--record-reward-steps", action="store_true")
     evaluate.add_argument(
@@ -931,6 +950,9 @@ def _base_resolved(run_dir, method, manifest, config, values, args, git_sha):
         "roi_count": args.roi_count if args.roi_count is not None else [ROI_COUNT_MIN, ROI_COUNT_MAX],
         "checkpoint_interval": values["checkpoint_interval"],
         "mutual_next_hop_guard": args.mutual_next_hop_guard,
+        "task_reassignment_trigger_mode": (
+            args.task_reassignment_trigger_mode
+        ),
         "formal_checkpoint_episode": FORMAL_CHECKPOINT_EPISODE,
         "movement_hyperparameters": FORMAL_EXPERIMENT_DEFAULTS["movement_hyperparameters"],
         "effective_movement_agent_configuration": movement_agent_configuration(
@@ -1088,6 +1110,9 @@ def run(args):
         run_directory=str(run_dir),
         routing_training_diagnostics=bool(
             args.routing_training_diagnostics
+        ),
+        task_reassignment_trigger_mode=(
+            args.task_reassignment_trigger_mode
         ),
     )
     manifest.save(run_dir / "scenario_manifest.json")
@@ -1284,6 +1309,25 @@ def run_resume(args):
                 f"saved={'on' if saved_guard_enabled else 'off'}, "
                 f"requested={requested_guard}"
             )
+    saved_reassignment_mode = resolved.get(
+        "task_reassignment_trigger_mode",
+        resolved.get("training_config", {}).get(
+            "task_reassignment_trigger_mode",
+            DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+        ),
+    )
+    requested_reassignment_mode = getattr(
+        args, "task_reassignment_trigger_mode", None
+    )
+    if (
+        requested_reassignment_mode is not None
+        and requested_reassignment_mode != saved_reassignment_mode
+    ):
+        raise RuntimeError(
+            "resume task-reassignment trigger mode conflicts with the saved run: "
+            f"saved={saved_reassignment_mode}, "
+            f"requested={requested_reassignment_mode}"
+        )
     explorer_protocol_upgrade = None
     if method.llm_explorer_enabled:
         if method.llm_explorer_first_gen_enabled:
@@ -1862,6 +1906,9 @@ def run_evaluate(args):
         enable_plots=False,
         enable_csv=False,
         random_seed=int(resolved["seed"]),
+        task_reassignment_trigger_mode=(
+            args.task_reassignment_trigger_mode
+        ),
     )
     result = train(
         config,

@@ -10,9 +10,11 @@ from evaluation_selection import (
     resolve_roi_counts,
 )
 from experiment_config import (
+    DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
     FORMAL_EXPERIMENT_DEFAULTS,
     METHOD_REGISTRY,
     MethodSpec,
+    TASK_REASSIGNMENT_TRIGGER_MODES,
 )
 from paper_evaluation import (
     PAPER_EVALUATION_SUITES,
@@ -49,6 +51,11 @@ def build_parser():
     parser.add_argument("--collect-search-diagnostics", action="store_true")
     parser.add_argument(
         "--mutual-next-hop-guard", choices=("on", "off"), default="on"
+    )
+    parser.add_argument(
+        "--task-reassignment-trigger-mode",
+        choices=TASK_REASSIGNMENT_TRIGGER_MODES,
+        default=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
     )
     episode_horizon = parser.add_mutually_exclusive_group()
     episode_horizon.add_argument("--episode-horizon-s", type=int)
@@ -298,6 +305,9 @@ def main(argv=None):
             args.suite == "fixed_roi" and (explicit_checkpoint or explicit_roi)
         ),
         mutual_next_hop_guard=args.mutual_next_hop_guard,
+        task_reassignment_trigger_mode=(
+            args.task_reassignment_trigger_mode
+        ),
     )
     print(json.dumps(result, ensure_ascii=False))
     return 0

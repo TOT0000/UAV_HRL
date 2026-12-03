@@ -74,6 +74,7 @@ from experiment_config import (
     COM_PACKET_SIZE_BITS,
     COM_OFFERED_RATE_BPS,
     DEFAULT_TRAINING_SEED,
+    DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
     ENVIRONMENT_HEIGHT_M,
     ENVIRONMENT_SIZE_EVALUATION_VALUES_M,
     ENVIRONMENT_WIDTH_M,
@@ -102,6 +103,7 @@ from experiment_config import (
     TASK_POTENTIAL_BETA_COM,
     TASK_POTENTIAL_BETA_SEARCH,
     TASK_POTENTIAL_BETA_VS,
+    TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION,
     TOTAL_COMMUNICATION_BANDWIDTH_HZ,
     effective_training_config,
     exploration_schedule_configuration,
@@ -109,6 +111,7 @@ from experiment_config import (
     comparison_method_configuration,
     routing_agent_configuration,
     resolve_method_training_config,
+    normalize_task_reassignment_trigger_mode,
 )
 from movement_agents import create_movement_agent, sample_random_joint_action
 from observation_strategy import (
@@ -385,6 +388,9 @@ class TrainingConfig:
     packet_outcome_artifact_mode: str = PACKET_OUTCOME_MODE_DISABLED
     packet_outcome_collection_limit: int = 0
     routing_training_diagnostics: bool = False
+    task_reassignment_trigger_mode: str = (
+        DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE
+    )
 
     def __post_init__(self):
         if self.mode not in {"smoke", "train", "custom"}:
@@ -398,6 +404,11 @@ class TrainingConfig:
             raise TypeError("collect_packet_outcomes must be boolean")
         if type(self.routing_training_diagnostics) is not bool:
             raise TypeError("routing_training_diagnostics must be boolean")
+        self.task_reassignment_trigger_mode = (
+            normalize_task_reassignment_trigger_mode(
+                self.task_reassignment_trigger_mode
+            )
+        )
         bounded = self.packet_outcome_artifact_mode == PACKET_OUTCOME_MODE_BOUNDED
         if self.collect_packet_outcomes != bounded:
             raise ValueError(
@@ -2856,7 +2867,12 @@ def train(
         uav_tx_power_dbm=resolved_evaluation["uav_tx_power_dbm"],
         sr_speed_mps_override=resolved_evaluation["sr_speed_mps"],
     )
-    env.configure_method(method_spec)
+    env.configure_method(
+        method_spec,
+        task_reassignment_trigger_mode=(
+            config.task_reassignment_trigger_mode
+        ),
+    )
     # Formal execution initializes interval zero only after the canonical
     # slot-0 SR boundary movement. Direct Simulator callers retain the eager
     # reset behavior unless they explicitly opt into this two-phase lifecycle.
@@ -3648,6 +3664,7 @@ def train(
             env.apply_scenario_entry(scenario_entry)
             scenario_id = str(scenario_entry["scenario_id"])
         executed_scenario_ids.append(scenario_id)
+        env.active_episode_index = int(episode)
         env.prepare_initial_movement_interval()
         episode_dual_task_accumulator = (
             empty_dual_task_accumulator() if collect_sr_speed_diagnostics else None
@@ -4433,6 +4450,21 @@ def train(
             interval_delivered_mbits = interval_delivered_bits / 1e6
             backlog_after = _active_backlog(packet_engine)
             done = interval == config.episode_seconds - 1
+            deadline_window_counts = packet_engine.deadline_window_qos_counts(
+                float(interval), float(interval + 1)
+            )
+            env.record_reassignment_performance_interval(
+                start_time_seconds=float(interval),
+                end_time_seconds=float(interval + 1),
+                delivered_useful_bits=float(interval_delivered_bits),
+                mobility_energy_j=float(interval_energy),
+                deadline_eligible_packets=deadline_window_counts[
+                    "eligible_packets"
+                ],
+                deadline_violated_packets=deadline_window_counts[
+                    "violated_packets"
+                ],
+            )
             if not done:
                 env._assignment_packet_engine = packet_engine
                 try:
@@ -5340,6 +5372,15 @@ def train(
                     else {}
                 ),
                 "sr_speed_mps": float(env.sr_speed_mps),
+                "task_reassignment_trigger_mode": (
+                    env.task_reassignment_trigger_mode
+                ),
+                "task_reassignment_metadata": copy.deepcopy(
+                    env.assignment_metadata()["task_reassignment_trigger"]
+                ),
+                "task_assignment_history": copy.deepcopy(
+                    env.assignment_history
+                ),
                 "sr_movement_diagnostics": sr_episode_summary,
                 "sr_movement_events": copy.deepcopy(env.sr_movement_events),
                 "sr_direct_state_history": copy.deepcopy(
@@ -6652,6 +6693,13 @@ def train(
             "evaluation_environment_height_m": int(env.env_height),
             "scenario_sr_base_speed_mps": float(env.sr_base_speed_mps),
             "effective_sr_speed_mps": float(env.sr_speed_mps),
+            "task_reassignment_trigger_mode": (
+                env.task_reassignment_trigger_mode
+            ),
+            "task_reassignment_trigger_metadata": {
+                "contract_version": TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION,
+                "mode": env.task_reassignment_trigger_mode,
+            },
             "sr_speed_override_mps": resolved_evaluation["sr_speed_mps"],
             "sr_update_seconds": float(env.sr_update_seconds),
             "training_episode_horizon_s": int(

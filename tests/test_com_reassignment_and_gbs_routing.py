@@ -427,6 +427,7 @@ def _run_formal_routing_loop_outage_case(slot_positions):
         enable_plots=False,
         enable_csv=False,
         random_seed=977,
+        task_reassignment_trigger_mode="sustained_com_outage",
     )
     with (
         mock.patch.object(
