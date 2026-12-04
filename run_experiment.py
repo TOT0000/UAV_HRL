@@ -29,6 +29,8 @@ from experiment_config import (
     ROUTING_WARMUP_TRANSITIONS,
     TASK_REASSIGNMENT_TRIGGER_MODES,
     TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
+    TD3_DELAY_COST_ETA,
+    TD3_DELAY_COST_SCALE_PACKETS,
     effective_training_config,
     exploration_schedule_configuration,
     comparison_method_configuration,
@@ -133,6 +135,10 @@ TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION = (
     "uav-hrl-task-reassignment-events-v1"
 )
 TASK_REASSIGNMENT_EVENT_FILENAME = "task_reassignment_events.jsonl"
+MOVEMENT_PERFORMANCE_HISTORY_SCHEMA_VERSION = (
+    "uav-hrl-movement-performance-history-v1-td3-delay-cost"
+)
+MOVEMENT_PERFORMANCE_HISTORY_FILENAME = "movement_performance_history.jsonl"
 
 
 def _explorer_schema_version(method):
@@ -461,11 +467,154 @@ def _reconcile_task_reassignment_events(run_dir, completed_episode_limit):
     _replace_task_reassignment_events(path, rows)
 
 
+def _read_movement_performance_history(path):
+    path = Path(path)
+    if not path.is_file():
+        return []
+    rows = []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for line_number, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            if line_number == len(lines):
+                break
+            raise RuntimeError(
+                "movement performance history contains invalid non-tail JSON"
+            ) from exc
+        if (
+            not isinstance(row, dict)
+            or row.get("schema_version")
+            != MOVEMENT_PERFORMANCE_HISTORY_SCHEMA_VERSION
+            or not isinstance(row.get("episode"), int)
+            or not isinstance(row.get("intervals"), list)
+        ):
+            raise RuntimeError("movement performance history contains an invalid row")
+        rows.append(row)
+    return rows
+
+
+def _movement_performance_episode_row(episode_row):
+    return {
+        "schema_version": MOVEMENT_PERFORMANCE_HISTORY_SCHEMA_VERSION,
+        "episode": int(episode_row["episode"]),
+        "scenario_id": episode_row.get("scenario_id"),
+        "task_reassignment_trigger_mode": episode_row.get(
+            "task_reassignment_trigger_mode",
+            DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+        ),
+        "td3_delay_cost_enabled": bool(
+            episode_row.get("td3_delay_cost_enabled", False)
+        ),
+        "mu_delay_used": float(episode_row.get("mu_delay_used", 0.0)),
+        "mu_delay_after_episode": float(
+            episode_row.get("mu_delay_after_episode", 0.0)
+        ),
+        "delay_cost_scale_packets": float(
+            episode_row.get(
+                "td3_delay_cost_scale_packets",
+                TD3_DELAY_COST_SCALE_PACKETS,
+            )
+        ),
+        "eta_delay": float(
+            episode_row.get("td3_delay_cost_eta", TD3_DELAY_COST_ETA)
+        ),
+        "system_eligible_packets": int(
+            episode_row.get("system_qos_eligible_packets", 0)
+        ),
+        "system_violated_packets": int(
+            episode_row.get("system_qos_violation_count", 0)
+        ),
+        "system_dvp": episode_row.get("system_qos_violation_probability"),
+        "intervals": episode_row.get("performance_interval_history", []),
+        "performance_observations": episode_row.get(
+            "performance_reassignment_history", []
+        ),
+        "task_assignments": episode_row.get("task_assignment_history", []),
+    }
+
+
+def _replace_movement_performance_history(path, rows):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".jsonl.tmp")
+    temporary.write_text(
+        "".join(
+            json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+            for row in sorted(rows, key=lambda item: int(item["episode"]))
+        ),
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def _movement_performance_history_tail(path):
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        return True, None
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        end = handle.tell()
+        handle.seek(end - 1)
+        ends_with_newline = handle.read(1) == b"\n"
+        position = end
+        chunks = []
+        newline_count = 0
+        while position > 0 and newline_count < 2:
+            size = min(8192, position)
+            position -= size
+            handle.seek(position)
+            chunk = handle.read(size)
+            chunks.append(chunk)
+            newline_count += chunk.count(b"\n")
+    tail = b"".join(reversed(chunks)).rstrip(b"\r\n")
+    if not tail or not ends_with_newline:
+        return bool(ends_with_newline), None
+    row = json.loads(tail.rsplit(b"\n", 1)[-1].decode("utf-8"))
+    return True, row
+
+
+def _write_movement_performance_history(run_dir, episode_row):
+    path = Path(run_dir) / MOVEMENT_PERFORMANCE_HISTORY_FILENAME
+    new_row = _movement_performance_episode_row(episode_row)
+    episode = int(new_row["episode"])
+    ends_with_newline, last_row = _movement_performance_history_tail(path)
+    if ends_with_newline and (
+        last_row is None or int(last_row["episode"]) < episode
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="") as handle:
+            handle.write(
+                json.dumps(new_row, ensure_ascii=False, allow_nan=False) + "\n"
+            )
+        return
+    existing = _read_movement_performance_history(path)
+    retained = [row for row in existing if int(row["episode"]) != episode]
+    _replace_movement_performance_history(path, [*retained, new_row])
+
+
+def _reconcile_movement_performance_history(run_dir, completed_episode_limit):
+    path = Path(run_dir) / MOVEMENT_PERFORMANCE_HISTORY_FILENAME
+    if not path.is_file():
+        return
+    _replace_movement_performance_history(
+        path,
+        [
+            row
+            for row in _read_movement_performance_history(path)
+            if int(row["episode"]) <= int(completed_episode_limit)
+        ],
+    )
+
+
 def _standard_training_episode_observer(run_dir, method):
     downstream = _llm_episode_observer(run_dir, method)
 
     def persist(row):
         _write_task_reassignment_events(run_dir, row)
+        _write_movement_performance_history(run_dir, row)
         if downstream is not None:
             downstream(row)
 
@@ -486,8 +635,12 @@ def _resume_training_episode_observer(
             _reconcile_task_reassignment_events(
                 run_dir, completed_episode_limit
             )
+            _reconcile_movement_performance_history(
+                run_dir, completed_episode_limit
+            )
             reconciled = True
         _write_task_reassignment_events(run_dir, row)
+        _write_movement_performance_history(run_dir, row)
         if downstream is not None:
             downstream(row)
 
@@ -798,7 +951,21 @@ def _add_training_options(parser):
         "--task-reassignment-trigger-mode",
         choices=TASK_REASSIGNMENT_TRIGGER_MODES,
         default=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
-        help="full-assignment trigger mode (default: performance_degradation)",
+        help="full-assignment trigger mode (default: new_roi_only)",
+    )
+    parser.add_argument(
+        "--td3-delay-cost",
+        choices=("on", "off"),
+        default=None,
+        help="override the method-owned TD3 system-delay cost default",
+    )
+    parser.add_argument(
+        "--td3-delay-cost-scale-packets",
+        type=float,
+        default=TD3_DELAY_COST_SCALE_PACKETS,
+    )
+    parser.add_argument(
+        "--td3-delay-cost-eta", type=float, default=TD3_DELAY_COST_ETA
     )
     parser.add_argument(
         "--routing-training-diagnostics",
@@ -1216,6 +1383,14 @@ def _base_resolved(run_dir, method, manifest, config, values, args, git_sha):
             "path": str((run_dir / TASK_REASSIGNMENT_EVENT_FILENAME).resolve()),
             "episode_commit_semantics": "completed_episode_atomic_replace",
         },
+        "movement_performance_history_artifact": {
+            "schema_version": MOVEMENT_PERFORMANCE_HISTORY_SCHEMA_VERSION,
+            "format": "one_episode_per_jsonl_row",
+            "path": str(
+                (run_dir / MOVEMENT_PERFORMANCE_HISTORY_FILENAME).resolve()
+            ),
+            "interval_semantics": "one_authoritative_movement_interval_row",
+        },
         "formal_checkpoint_episode": FORMAL_CHECKPOINT_EPISODE,
         "movement_hyperparameters": FORMAL_EXPERIMENT_DEFAULTS["movement_hyperparameters"],
         "effective_movement_agent_configuration": movement_agent_configuration(
@@ -1377,6 +1552,13 @@ def run(args):
         task_reassignment_trigger_mode=(
             args.task_reassignment_trigger_mode
         ),
+        td3_delay_cost_enabled=(
+            None
+            if args.td3_delay_cost is None
+            else args.td3_delay_cost == "on"
+        ),
+        td3_delay_cost_scale_packets=args.td3_delay_cost_scale_packets,
+        td3_delay_cost_eta=args.td3_delay_cost_eta,
     )
     manifest.save(run_dir / "scenario_manifest.json")
     resolved = _base_resolved(run_dir, method, manifest, config, values, args, git_sha)
@@ -1587,6 +1769,17 @@ def run_resume(args):
                 (run_dir / TASK_REASSIGNMENT_EVENT_FILENAME).resolve()
             ),
             "episode_commit_semantics": "completed_episode_atomic_replace",
+        },
+    )
+    resolved.setdefault(
+        "movement_performance_history_artifact",
+        {
+            "schema_version": MOVEMENT_PERFORMANCE_HISTORY_SCHEMA_VERSION,
+            "format": "one_episode_per_jsonl_row",
+            "path": str(
+                (run_dir / MOVEMENT_PERFORMANCE_HISTORY_FILENAME).resolve()
+            ),
+            "interval_semantics": "one_authoritative_movement_interval_row",
         },
     )
     explorer_protocol_upgrade = None

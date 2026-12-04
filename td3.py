@@ -358,6 +358,9 @@ class TD3():
         potential_shaping_enabled=False,
         intrinsic_reward_fn=None,
         intrinsic_eta=0.0,
+        td3_delay_cost_enabled=False,
+        mu_delay=0.0,
+        delay_cost_scale_packets=1.0,
     ):
         (
             state,
@@ -380,6 +383,9 @@ class TD3():
             include_movement_masks=True,
             llm_reward_beta=llm_reward_beta,
             potential_shaping_enabled=potential_shaping_enabled,
+            td3_delay_cost_enabled=td3_delay_cost_enabled,
+            mu_delay=mu_delay,
+            delay_cost_scale_packets=delay_cost_scale_packets,
         )
         state = state.to(device)
         action = action.to(device)

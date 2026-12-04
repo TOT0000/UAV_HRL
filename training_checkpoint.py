@@ -58,6 +58,7 @@ from experiment_config import (
     INITIAL_COMMUNICATION_TOPOLOGY_CONTRACT_VERSION,
     MOVEMENT_ACTION_PROJECTION_CONTRACT_VERSION,
     PRE_POLICY_COMMAND_MOVEMENT_REPLAY_CONTRACT_VERSION,
+    PRE_TD3_DELAY_COST_MOVEMENT_REPLAY_CONTRACT_VERSION,
     MOVEMENT_REPLAY_CONTRACT_VERSION,
     MOVEMENT_WARMUP_CONTRACT_VERSION,
     MAX_3D_COMMUNICATION_DISTANCE_M,
@@ -163,6 +164,8 @@ JOINT_REPLAY_FIELDS = (
     "c10_penalty",
     "com_range_penalty",
     "ratio_objective_reward",
+    "deadline_eligible_count",
+    "deadline_violated_count",
     "current_movement_mask",
     "next_movement_mask",
     "movement_mask_valid",
@@ -1764,7 +1767,10 @@ def _validate_checkpoint_schema(metadata):
                 "training run"
             )
         model_only_legacy_replay_is_safe = (
-            replay_contract == PRE_POLICY_COMMAND_MOVEMENT_REPLAY_CONTRACT_VERSION
+            replay_contract in {
+                PRE_POLICY_COMMAND_MOVEMENT_REPLAY_CONTRACT_VERSION,
+                PRE_TD3_DELAY_COST_MOVEMENT_REPLAY_CONTRACT_VERSION,
+            }
             and checkpoint_type == MODEL_CHECKPOINT_TYPE
         )
         mismatches = {
@@ -1977,8 +1983,10 @@ def validate_model_checkpoint_metadata(
         model_config_fields = FORMAL_CORE_CONFIG_FIELDS
         if (
             metadata.get("checkpoint_type") == MODEL_CHECKPOINT_TYPE
-            and metadata.get("movement_replay_contract_version")
-            == PRE_POLICY_COMMAND_MOVEMENT_REPLAY_CONTRACT_VERSION
+            and metadata.get("movement_replay_contract_version") in {
+                PRE_POLICY_COMMAND_MOVEMENT_REPLAY_CONTRACT_VERSION,
+                PRE_TD3_DELAY_COST_MOVEMENT_REPLAY_CONTRACT_VERSION,
+            }
         ):
             # Model-only evaluation never loads replay, so its historical
             # replay-action identity is not a policy-weight incompatibility.

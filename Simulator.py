@@ -81,6 +81,7 @@ from experiment_config import (
     TASK_REASSIGNMENT_PERFORMANCE_WINDOW_SECONDS,
     TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION,
     TASK_REASSIGNMENT_TRIGGER_MODES,
+    TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY,
     TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
     TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
     TASK_REASSIGNMENT_VIOLATION_RATE_INCREASE,
@@ -345,6 +346,7 @@ class Simulator:
         self.pending_assignment_events = []
         self._performance_reassignment_samples = []
         self.performance_reassignment_history = []
+        self.performance_interval_history = []
         self._last_full_assignment_time_seconds = None
         self.sr_direct_to_gs = {}
         self.sr_direct_state_history = []
@@ -655,6 +657,9 @@ class Simulator:
         mobility_energy_j,
         deadline_eligible_packets,
         deadline_violated_packets,
+        mu_delay=0.0,
+        delay_cost_scale_packets=1.0,
+        td3_delay_cost_enabled=False,
     ):
         """Record one authoritative one-second system-performance slice."""
 
@@ -666,9 +671,13 @@ class Simulator:
         violated = int(deadline_violated_packets)
         if eligible < 0 or violated < 0 or violated > eligible:
             raise ValueError("invalid deadline-window QoS counts")
-        if self._performance_reassignment_samples:
+        interval_history = getattr(self, "performance_interval_history", None)
+        if interval_history is None:
+            interval_history = []
+            self.performance_interval_history = interval_history
+        if interval_history:
             previous_end = float(
-                self._performance_reassignment_samples[-1]["end_time_seconds"]
+                interval_history[-1]["end_time_seconds"]
             )
             if not math.isclose(start, previous_end, rel_tol=0.0, abs_tol=1e-12):
                 raise RuntimeError("reassignment performance slices are not contiguous")
@@ -677,16 +686,34 @@ class Simulator:
             and start < float(self._last_full_assignment_time_seconds) - 1e-12
         ):
             raise RuntimeError("performance slice predates the last assignment")
-        self._performance_reassignment_samples.append(
-            {
-                "start_time_seconds": start,
-                "end_time_seconds": end,
-                "delivered_useful_bits": float(delivered_useful_bits),
-                "mobility_energy_j": float(mobility_energy_j),
-                "deadline_eligible_packets": eligible,
-                "deadline_violated_packets": violated,
-            }
-        )
+        scale = float(delay_cost_scale_packets)
+        multiplier = float(mu_delay)
+        if scale <= 0.0 or not np.isfinite(scale):
+            raise ValueError("delay cost scale must be positive")
+        if multiplier < 0.0 or not np.isfinite(multiplier):
+            raise ValueError("delay cost multiplier must be non-negative")
+        normalized_cost = violated / scale
+        row = {
+            "scenario_id": getattr(self, "active_scenario_id", None),
+            "episode_index": getattr(self, "active_episode_index", None),
+            "start_time_seconds": start,
+            "end_time_seconds": end,
+            "delivered_useful_bits": float(delivered_useful_bits),
+            "mobility_energy_j": float(mobility_energy_j),
+            "deadline_eligible_packets": eligible,
+            "deadline_violated_packets": violated,
+            "td3_delay_cost_enabled": bool(td3_delay_cost_enabled),
+            "mu_delay": multiplier,
+            "normalized_delay_cost": float(normalized_cost),
+            "weighted_delay_cost": float(
+                multiplier * normalized_cost if td3_delay_cost_enabled else 0.0
+            ),
+            "assignment_invocation": int(
+                getattr(self, "assignment_invocations", 0)
+            ),
+        }
+        self._performance_reassignment_samples.append(dict(row))
+        interval_history.append(dict(row))
 
     @staticmethod
     def _summarize_performance_window(samples):
@@ -1264,6 +1291,10 @@ class Simulator:
                 "performance_degradation_trigger_enabled": (
                     self.task_reassignment_trigger_mode
                     == TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
+                ),
+                "new_roi_only_trigger_enabled": (
+                    self.task_reassignment_trigger_mode
+                    == TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY
                 ),
                 "observed_performance_is_separate_from_trigger_reasons": True,
                 "performance_window_seconds": (
@@ -1980,6 +2011,11 @@ class Simulator:
                 if self.performance_reassignment_history
                 else None
             ),
+            "latest_performance_interval_index": (
+                len(getattr(self, "performance_interval_history", ())) - 1
+                if getattr(self, "performance_interval_history", ())
+                else None
+            ),
             "latest_com_reassignment_evaluation_index": (
                 len(self.com_reassignment_history) - 1
                 if self.com_reassignment_history
@@ -2493,6 +2529,7 @@ class Simulator:
         self.pending_assignment_events = []
         self._performance_reassignment_samples = []
         self.performance_reassignment_history = []
+        self.performance_interval_history = []
         self._last_full_assignment_time_seconds = None
         self.last_assignment = None
         self.search_release_time = None

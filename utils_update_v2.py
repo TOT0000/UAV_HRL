@@ -218,6 +218,12 @@ class ReplayBufferJoint:
         self.c9_penalty = np.zeros((self.max_size, 1), dtype=np.float32)
         self.c10_penalty = np.zeros((self.max_size, 1), dtype=np.float32)
         self.com_range_penalty = np.zeros((self.max_size, 1), dtype=np.float32)
+        self.deadline_eligible_count = np.zeros(
+            (self.max_size, 1), dtype=np.int32
+        )
+        self.deadline_violated_count = np.zeros(
+            (self.max_size, 1), dtype=np.int32
+        )
         self.auxiliary_fields = REPLAY_AUXILIARY_FIELDS
         self.auxiliary_schema_version = REPLAY_AUXILIARY_SCHEMA_VERSION
         self.record_auxiliary = bool(record_auxiliary)
@@ -266,6 +272,8 @@ class ReplayBufferJoint:
         dinkelbach_lambda=0.0,
         llm_extra_reward=None,
         potential_shaping=None,
+        deadline_eligible_count=0,
+        deadline_violated_count=0,
     ):
         index = self.ptr
         state_array = _to_np_float32(state)
@@ -302,6 +310,12 @@ class ReplayBufferJoint:
         self.c9_penalty[index, 0] = float(c9_penalty)
         self.c10_penalty[index, 0] = float(c10_penalty)
         self.com_range_penalty[index, 0] = float(com_range_penalty)
+        eligible = int(deadline_eligible_count)
+        violated = int(deadline_violated_count)
+        if eligible < 0 or violated < 0 or violated > eligible:
+            raise ValueError("invalid movement deadline eligible/violated counts")
+        self.deadline_eligible_count[index, 0] = eligible
+        self.deadline_violated_count[index, 0] = violated
         if self.record_llm_reward:
             if llm_extra_reward is None or not np.isfinite(llm_extra_reward):
                 raise ValueError("LLM replay requires a finite extra reward")
@@ -381,6 +395,9 @@ class ReplayBufferJoint:
         c10_penalty_enabled=False,
         llm_reward_beta=0.0,
         potential_shaping_enabled=False,
+        td3_delay_cost_enabled=False,
+        mu_delay=0.0,
+        delay_cost_scale_packets=1.0,
     ):
         not_done = self.not_done[indices]
         delivered = self.delivered_mbits[indices]
@@ -410,6 +427,16 @@ class ReplayBufferJoint:
                 + MOVEMENT_CONSTRAINT_WEIGHT_C10 * self.c10_penalty[indices]
             )
         reward = objective - penalty_scale * constraint_penalty
+        if td3_delay_cost_enabled:
+            scale = float(delay_cost_scale_packets)
+            multiplier = float(mu_delay)
+            if not np.isfinite(scale) or scale <= 0.0:
+                raise ValueError("delay_cost_scale_packets must be positive")
+            if not np.isfinite(multiplier) or multiplier < 0.0:
+                raise ValueError("mu_delay must be finite and non-negative")
+            reward = reward - multiplier * (
+                self.deadline_violated_count[indices].astype(np.float32) / scale
+            )
         beta = float(llm_reward_beta)
         if beta != 0.0:
             if not self.record_llm_reward:
@@ -435,6 +462,9 @@ class ReplayBufferJoint:
         include_movement_masks=False,
         llm_reward_beta=0.0,
         potential_shaping_enabled=False,
+        td3_delay_cost_enabled=False,
+        mu_delay=0.0,
+        delay_cost_scale_packets=1.0,
     ):
         if self.size <= 0:
             raise ValueError("Replay buffer is empty")
@@ -451,6 +481,9 @@ class ReplayBufferJoint:
             c10_penalty_enabled=c10_penalty_enabled,
             llm_reward_beta=llm_reward_beta,
             potential_shaping_enabled=potential_shaping_enabled,
+            td3_delay_cost_enabled=td3_delay_cost_enabled,
+            mu_delay=mu_delay,
+            delay_cost_scale_packets=delay_cost_scale_packets,
         )
         batch = (
             torch.from_numpy(self.state[indices]).to(self.device),
@@ -483,6 +516,8 @@ class ReplayBufferJoint:
             "c10_penalty",
             "com_range_penalty",
             "ratio_objective_reward",
+            "deadline_eligible_count",
+            "deadline_violated_count",
             "current_movement_mask",
             "next_movement_mask",
             "movement_mask_valid",

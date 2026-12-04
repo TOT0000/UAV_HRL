@@ -156,13 +156,15 @@ ASSIGNMENT_CONTRACT_VERSION = (
 )
 TASK_REASSIGNMENT_TRIGGER_PERFORMANCE = "performance_degradation"
 TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE = "sustained_com_outage"
+TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY = "new_roi_only"
 TASK_REASSIGNMENT_TRIGGER_MODES = (
+    TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY,
     TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
     TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
 )
-DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE = TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
+DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE = TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY
 TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION = (
-    "new-roi-or-mode-selected-full-reassignment-v2-observed-windows"
+    "initial-and-new-roi-only-default-with-observed-diagnostic-windows-v3"
 )
 TASK_REASSIGNMENT_PERFORMANCE_WINDOW_SECONDS = 10.0
 TASK_REASSIGNMENT_EE_RETAINED_FRACTION = 0.90
@@ -172,6 +174,8 @@ TASK_REASSIGNMENT_VIOLATION_RATE_INCREASE = 0.02
 def normalize_task_reassignment_trigger_mode(value):
     mode = str(value).strip().lower().replace("-", "_")
     aliases = {
+        "new_roi": TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY,
+        "roi_only": TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY,
         "performance": TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
         "system_performance": TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
         "outage": TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
@@ -250,6 +254,17 @@ SAFE_DDQN_ETA_C = 0.05
 SAFE_DDQN_LAMBDA_UPDATE_SCOPE = "episode_end"
 SAFE_DDQN_LAMBDA_UPDATE_MODE = "direct_episode_system_dvp"
 SAFE_DDQN_EVALUATION_LAMBDA_MODE = "checkpoint_frozen"
+TD3_DELAY_COST_CONTRACT_VERSION = (
+    "system-deadline-window-count-replay-reconstruction-episode-dual-v1"
+)
+TD3_DELAY_COST_TARGET_PROBABILITY = 0.05
+# One normalized cost unit represents ten first-time deadline violations.  At
+# the canonical 50 packet/s COM load, the 5% target is 0.25 units/s, keeping
+# the term on the same order as the existing per-second geometry penalties.
+TD3_DELAY_COST_SCALE_PACKETS = 10.0
+TD3_DELAY_COST_ETA = 0.05
+TD3_DELAY_COST_INITIAL_MU = 0.0
+TD3_DELAY_COST_EVALUATION_MODE = "checkpoint_frozen"
 ROUTING_MASK_SCOPE = "every_slot"
 MOVEMENT_INTERVAL_SECONDS = 1.0
 MOVEMENT_WARMUP_TRANSITIONS = 10_000
@@ -317,8 +332,11 @@ MOVEMENT_ACTION_PROJECTION_CONTRACT_VERSION = (
 PRE_POLICY_COMMAND_MOVEMENT_REPLAY_CONTRACT_VERSION = (
     "boundary-aligned-next-state-post-action-constraint-penalties-executed-action-hover-mask-capacity-50000-v10"
 )
-MOVEMENT_REPLAY_CONTRACT_VERSION = (
+PRE_TD3_DELAY_COST_MOVEMENT_REPLAY_CONTRACT_VERSION = (
     "boundary-aligned-sr-aware-next-state-weighted-constraints-policy-command-v13"
+)
+MOVEMENT_REPLAY_CONTRACT_VERSION = (
+    "boundary-aligned-policy-command-raw-deadline-counts-reconstructed-delay-cost-v14"
 )
 MOVEMENT_WARMUP_CONTRACT_VERSION = "global-joint-transition-boundary-10000-v1"
 PROPULSION_PARAMETERS = MappingProxyType(
@@ -758,6 +776,14 @@ class MethodSpec:
         return self.routing in {"safe_ddqn", "dqn", "ddqn"}
 
     @property
+    def td3_delay_cost_default_enabled(self) -> bool:
+        """Enable the new movement constraint only for Ours-family TD3 runs."""
+
+        return self.method_id == CURRENT_METHOD_ID or self.method_id.startswith(
+            "td3_dinkelbach_llm_explorer"
+        )
+
+    @property
     def c10_penalty_enabled(self) -> bool:
         """Whether the computed C10 auxiliary value enters the movement reward."""
 
@@ -968,6 +994,9 @@ def movement_agent_configuration(method_spec: MethodSpec, training_config=None) 
         )
     )
     learned = bool(method_spec.learns_movement)
+    delay_cost_enabled = resolved_training.get("td3_delay_cost_enabled")
+    if delay_cost_enabled is None:
+        delay_cost_enabled = method_spec.td3_delay_cost_default_enabled
     return {
         "movement_agent_kind": method_spec.agent,
         "movement_agent_gamma": common["gamma"],
@@ -1023,6 +1052,29 @@ def movement_agent_configuration(method_spec: MethodSpec, training_config=None) 
             "replay": learned,
             "warmup": learned,
             "target_policy_smoothing": method_spec.agent == "td3",
+        },
+        "td3_delay_cost": {
+            "enabled": bool(delay_cost_enabled and method_spec.agent == "td3"),
+            "contract_version": TD3_DELAY_COST_CONTRACT_VERSION,
+            "system_dvp_target": TD3_DELAY_COST_TARGET_PROBABILITY,
+            "cost_scale_packets": float(
+                resolved_training.get(
+                    "td3_delay_cost_scale_packets",
+                    TD3_DELAY_COST_SCALE_PACKETS,
+                )
+            ),
+            "eta_delay": float(
+                resolved_training.get("td3_delay_cost_eta", TD3_DELAY_COST_ETA)
+            ),
+            "initial_mu_delay": float(
+                resolved_training.get(
+                    "td3_delay_cost_initial_mu",
+                    TD3_DELAY_COST_INITIAL_MU,
+                )
+            ),
+            "evaluation_mode": TD3_DELAY_COST_EVALUATION_MODE,
+            "raw_cost": "first-time system deadline violations per movement interval",
+            "normalized_cost": "deadline_violated_packets / cost_scale_packets",
         },
     }
 
@@ -1179,20 +1231,27 @@ def resolve_method_training_config(config, method_spec: MethodSpec):
     """Apply only method-owned runtime overrides to a TrainingConfig value."""
 
     method_spec = MethodSpec.parse(method_spec.method_id)
-    if not method_spec.dinkelbach_update_interval_overridden:
-        return config
     if isinstance(config, dict):
         resolved = dict(config)
-        resolved["dinkelbach_update_interval_episodes"] = (
+        if resolved.get("td3_delay_cost_enabled") is None:
+            resolved["td3_delay_cost_enabled"] = (
+                method_spec.td3_delay_cost_default_enabled
+            )
+        if method_spec.dinkelbach_update_interval_overridden:
+            resolved["dinkelbach_update_interval_episodes"] = (
+                method_spec.dinkelbach_update_interval_episodes
+            )
+        return resolved
+    replacements = {}
+    if getattr(config, "td3_delay_cost_enabled", None) is None:
+        replacements["td3_delay_cost_enabled"] = (
+            method_spec.td3_delay_cost_default_enabled
+        )
+    if method_spec.dinkelbach_update_interval_overridden:
+        replacements["dinkelbach_update_interval_episodes"] = (
             method_spec.dinkelbach_update_interval_episodes
         )
-        return resolved
-    return replace(
-        config,
-        dinkelbach_update_interval_episodes=(
-            method_spec.dinkelbach_update_interval_episodes
-        ),
-    )
+    return replace(config, **replacements) if replacements else config
 
 
 def effective_training_config(config, method_spec: MethodSpec) -> dict:

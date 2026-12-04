@@ -679,14 +679,17 @@ def test_evaluation_config_fingerprint_distinguishes_guard_and_preserves_off():
     off = _evaluation_config_fingerprint(
         "ours", point, 10, 7, manifest,
         evaluation_routing_strategy=evaluation_routing_strategy_info(False),
+        task_reassignment_trigger_mode="sustained_com_outage",
     )
     on_a = _evaluation_config_fingerprint(
         "ours", point, 10, 7, manifest,
         evaluation_routing_strategy=evaluation_routing_strategy_info(True),
+        task_reassignment_trigger_mode="sustained_com_outage",
     )
     on_b = _evaluation_config_fingerprint(
         "ours", point, 10, 7, manifest,
         evaluation_routing_strategy=evaluation_routing_strategy_info(True),
+        task_reassignment_trigger_mode="sustained_com_outage",
     )
     assert off == legacy
     assert on_a == on_b

@@ -9,6 +9,7 @@ from Simulator import Simulator
 from HRL_task_aware import TrainingConfig, _trajectory_state
 from experiment_config import (
     MethodSpec,
+    TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY,
     TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
     TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
 )
@@ -325,9 +326,9 @@ def test_assignment_log_records_changed_pairs_and_com_range_status():
     )
 
 
-def test_training_config_defaults_to_performance_and_keeps_legacy_mode():
+def test_training_config_defaults_to_new_roi_only_and_keeps_legacy_modes():
     assert TrainingConfig(total_episodes=1).task_reassignment_trigger_mode == (
-        TASK_REASSIGNMENT_TRIGGER_PERFORMANCE
+        TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY
     )
     assert TrainingConfig(
         total_episodes=1,
@@ -335,6 +336,52 @@ def test_training_config_defaults_to_performance_and_keeps_legacy_mode():
     ).task_reassignment_trigger_mode == (
         TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
     )
+
+
+def test_new_roi_only_observes_performance_without_using_it_as_trigger():
+    env = _performance_env()
+    env.task_reassignment_trigger_mode = TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY
+    _record_seconds(
+        env,
+        previous_bits=100.0,
+        recent_bits=80.0,
+        previous_violated=5,
+        recent_violated=9,
+    )
+    observation = env._observe_reassignment_performance(20.0)
+    assert observation["observed_degradation_reasons"] == [
+        "energy_efficiency_relative_drop",
+        "delay_violation_rate_increase",
+    ]
+    assert env._performance_trigger_from_observation(observation) is None
+
+
+def test_new_roi_only_boundary_does_not_assign_for_performance_or_outage():
+    env = Simulator.__new__(Simulator)
+    env.sr_update_seconds = 1.0
+    env.task_reassignment_trigger_mode = TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY
+    env.need_reassign = False
+    env.search_release_reassignment_pending = False
+    env.advance_sr_teams = mock.Mock()
+    env.update_sr_direct_states = mock.Mock()
+    env.observe_com_outage_state = mock.Mock()
+    env.advance_channel_boundary = mock.Mock()
+    env._observe_reassignment_performance = mock.Mock(
+        return_value={
+            "time_seconds": 20.0,
+            "status": "complete",
+            "observed_degradation_reasons": [
+                "energy_efficiency_relative_drop",
+                "delay_violation_rate_increase",
+            ],
+        }
+    )
+    env.assign_tasks = mock.Mock()
+    env._try_sustained_com_reassignment = mock.Mock()
+
+    assert env.prepare_next_movement_interval(20) is False
+    env.assign_tasks.assert_not_called()
+    env._try_sustained_com_reassignment.assert_not_called()
 
 
 def test_evaluation_fingerprint_distinguishes_trigger_modes_reproducibly():

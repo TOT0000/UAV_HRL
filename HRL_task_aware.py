@@ -104,6 +104,11 @@ from experiment_config import (
     TASK_POTENTIAL_BETA_SEARCH,
     TASK_POTENTIAL_BETA_VS,
     TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION,
+    TD3_DELAY_COST_CONTRACT_VERSION,
+    TD3_DELAY_COST_ETA,
+    TD3_DELAY_COST_INITIAL_MU,
+    TD3_DELAY_COST_SCALE_PACKETS,
+    TD3_DELAY_COST_TARGET_PROBABILITY,
     TOTAL_COMMUNICATION_BANDWIDTH_HZ,
     effective_training_config,
     exploration_schedule_configuration,
@@ -225,7 +230,9 @@ from llm_state_rule_explorer import (
 )
 
 
-REWARD_STEP_RECORD_SCHEMA_VERSION = "uav-hrl-movement-reward-step-v3-linear-com"
+REWARD_STEP_RECORD_SCHEMA_VERSION = (
+    "uav-hrl-movement-reward-step-v4-system-deadline-delay-cost"
+)
 MOVEMENT_CONTROL_INTERVAL = int(round(MOVEMENT_INTERVAL_SECONDS / ROUTING_SLOT_SECONDS))
 if not np.isclose(
     MOVEMENT_CONTROL_INTERVAL * ROUTING_SLOT_SECONDS,
@@ -391,6 +398,10 @@ class TrainingConfig:
     task_reassignment_trigger_mode: str = (
         DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE
     )
+    td3_delay_cost_enabled: bool | None = None
+    td3_delay_cost_scale_packets: float = TD3_DELAY_COST_SCALE_PACKETS
+    td3_delay_cost_eta: float = TD3_DELAY_COST_ETA
+    td3_delay_cost_initial_mu: float = TD3_DELAY_COST_INITIAL_MU
 
     def __post_init__(self):
         if self.mode not in {"smoke", "train", "custom"}:
@@ -404,6 +415,23 @@ class TrainingConfig:
             raise TypeError("collect_packet_outcomes must be boolean")
         if type(self.routing_training_diagnostics) is not bool:
             raise TypeError("routing_training_diagnostics must be boolean")
+        if self.td3_delay_cost_enabled is not None and type(
+            self.td3_delay_cost_enabled
+        ) is not bool:
+            raise TypeError("td3_delay_cost_enabled must be boolean or None")
+        if (
+            not np.isfinite(self.td3_delay_cost_scale_packets)
+            or float(self.td3_delay_cost_scale_packets) <= 0.0
+        ):
+            raise ValueError("td3_delay_cost_scale_packets must be positive")
+        if not np.isfinite(self.td3_delay_cost_eta) or float(
+            self.td3_delay_cost_eta
+        ) < 0.0:
+            raise ValueError("td3_delay_cost_eta must be non-negative")
+        if not np.isfinite(self.td3_delay_cost_initial_mu) or float(
+            self.td3_delay_cost_initial_mu
+        ) < 0.0:
+            raise ValueError("td3_delay_cost_initial_mu must be non-negative")
         self.task_reassignment_trigger_mode = (
             normalize_task_reassignment_trigger_mode(
                 self.task_reassignment_trigger_mode
@@ -516,6 +544,109 @@ class TrainingConfig:
         if self.formal_evaluation_episode <= 0:
             raise ValueError("formal_evaluation_episode must be positive")
         validate_dinkelbach_config(self)
+
+
+@dataclass
+class TD3DelayCostState:
+    """Episode-frozen dual state for the movement system-DVP constraint."""
+
+    enabled: bool
+    target_probability: float
+    cost_scale_packets: float
+    eta_delay: float
+    current_mu_delay: float
+    update_count: int = 0
+    skipped_update_count: int = 0
+    last_update_status: str = "initialized"
+
+    @classmethod
+    def from_config(cls, config):
+        return cls(
+            enabled=bool(config.td3_delay_cost_enabled),
+            target_probability=float(TD3_DELAY_COST_TARGET_PROBABILITY),
+            cost_scale_packets=float(config.td3_delay_cost_scale_packets),
+            eta_delay=float(config.td3_delay_cost_eta),
+            current_mu_delay=float(config.td3_delay_cost_initial_mu),
+        )
+
+    @classmethod
+    def from_training_state(cls, payload, config, *, require_state):
+        saved = payload.get("td3_delay_cost_state")
+        if saved is None:
+            if require_state:
+                raise RuntimeError(
+                    "full-resume checkpoint lacks raw TD3 delay-cost state; "
+                    "historical replay cannot be migrated by assuming zero costs"
+                )
+            state = cls.from_config(config)
+            state.last_update_status = "historical_checkpoint_without_delay_cost"
+            return state
+        expected = {
+            "contract_version": TD3_DELAY_COST_CONTRACT_VERSION,
+            "enabled": bool(config.td3_delay_cost_enabled),
+            "target_probability": float(TD3_DELAY_COST_TARGET_PROBABILITY),
+            "cost_scale_packets": float(config.td3_delay_cost_scale_packets),
+            "eta_delay": float(config.td3_delay_cost_eta),
+        }
+        mismatches = {
+            key: (saved.get(key), value)
+            for key, value in expected.items()
+            if saved.get(key) != value
+        }
+        if mismatches:
+            raise RuntimeError(
+                "checkpoint TD3 delay-cost contract is incompatible: "
+                f"{mismatches}"
+            )
+        current = float(saved.get("current_mu_delay", float("nan")))
+        if not np.isfinite(current) or current < 0.0:
+            raise RuntimeError("checkpoint TD3 delay-cost multiplier is invalid")
+        return cls(
+            enabled=bool(saved["enabled"]),
+            target_probability=float(saved["target_probability"]),
+            cost_scale_packets=float(saved["cost_scale_packets"]),
+            eta_delay=float(saved["eta_delay"]),
+            current_mu_delay=current,
+            update_count=int(saved.get("update_count", 0)),
+            skipped_update_count=int(saved.get("skipped_update_count", 0)),
+            last_update_status=str(saved.get("last_update_status", "restored")),
+        )
+
+    def update_after_episode(self, violated, eligible):
+        violated, eligible = int(violated), int(eligible)
+        if not self.enabled:
+            self.last_update_status = "disabled"
+            return float(self.current_mu_delay)
+        if eligible <= 0:
+            self.skipped_update_count += 1
+            self.last_update_status = "skipped_no_eligible_packets"
+            return float(self.current_mu_delay)
+        probability = violated / float(eligible)
+        self.current_mu_delay = max(
+            0.0,
+            float(self.current_mu_delay)
+            + float(self.eta_delay)
+            * (probability - float(self.target_probability)),
+        )
+        self.update_count += 1
+        self.last_update_status = "updated"
+        return float(self.current_mu_delay)
+
+    def metadata(self):
+        return {
+            "contract_version": TD3_DELAY_COST_CONTRACT_VERSION,
+            "enabled": bool(self.enabled),
+            "target_probability": float(self.target_probability),
+            "cost_scale_packets": float(self.cost_scale_packets),
+            "cost_scale_unit": "first_time_deadline_violations_per_cost_unit",
+            "eta_delay": float(self.eta_delay),
+            "current_mu_delay": float(self.current_mu_delay),
+            "update_count": int(self.update_count),
+            "skipped_update_count": int(self.skipped_update_count),
+            "last_update_status": str(self.last_update_status),
+            "update_scope": "episode_end_system_ratio_of_sums",
+            "evaluation_mode": "checkpoint_frozen",
+        }
 
 
 def smoke_training_config():
@@ -833,6 +964,9 @@ def _trajectory_reassignment_histories(env):
     """Return each episode-wide reassignment history exactly once."""
 
     return {
+        "performance_interval_history": copy.deepcopy(
+            getattr(env, "performance_interval_history", [])
+        ),
         "performance_reassignment_history": copy.deepcopy(
             env.performance_reassignment_history
         ),
@@ -1676,6 +1810,10 @@ def _interval_reward(
     task_potential_enabled=True,
     c10_penalty_enabled=False,
     ratio_objective_reward=0.0,
+    td3_delay_cost_enabled=False,
+    deadline_violated_count=0,
+    mu_delay=0.0,
+    delay_cost_scale_packets=1.0,
 ):
     if reward_mode == "dinkelbach":
         objective = float(delivered_mbits) - float(current_lambda) * float(energy)
@@ -1690,7 +1828,19 @@ def _interval_reward(
         task_potential_enabled=task_potential_enabled,
         c10_penalty_enabled=c10_penalty_enabled,
     )
-    return float(objective - penalty)
+    delay_cost = 0.0
+    if td3_delay_cost_enabled:
+        scale = float(delay_cost_scale_packets)
+        multiplier = float(mu_delay)
+        violated = int(deadline_violated_count)
+        if scale <= 0.0 or not np.isfinite(scale):
+            raise ValueError("delay_cost_scale_packets must be positive")
+        if multiplier < 0.0 or not np.isfinite(multiplier):
+            raise ValueError("mu_delay must be finite and non-negative")
+        if violated < 0:
+            raise ValueError("deadline_violated_count must be non-negative")
+        delay_cost = multiplier * (violated / scale)
+    return float(objective - penalty - delay_cost)
 
 
 def _movement_constraint_penalty_total(
@@ -1815,6 +1965,9 @@ def _full_training_state(
     dinkelbach_active=True,
     lambda_cost_used_log=None,
     lambda_cost_after_episode_log=None,
+    mu_delay_used_log=None,
+    mu_delay_after_episode_log=None,
+    td3_delay_cost_state=None,
     fov_ema_state=None,
     sr_route_state=None,
     routing_lifecycle_state=None,
@@ -1830,6 +1983,22 @@ def _full_training_state(
         lambda_cost_used_log = [0.0] * completed_episode_count
     if lambda_cost_after_episode_log is None:
         lambda_cost_after_episode_log = [0.0] * completed_episode_count
+    if mu_delay_used_log is None:
+        mu_delay_used_log = [0.0] * completed_episode_count
+    if mu_delay_after_episode_log is None:
+        mu_delay_after_episode_log = [0.0] * completed_episode_count
+    if td3_delay_cost_state is None:
+        td3_delay_cost_state = {
+            "contract_version": TD3_DELAY_COST_CONTRACT_VERSION,
+            "enabled": False,
+            "target_probability": TD3_DELAY_COST_TARGET_PROBABILITY,
+            "cost_scale_packets": TD3_DELAY_COST_SCALE_PACKETS,
+            "eta_delay": TD3_DELAY_COST_ETA,
+            "current_mu_delay": 0.0,
+            "update_count": 0,
+            "skipped_update_count": 0,
+            "last_update_status": "disabled_legacy_helper_default",
+        }
     if fov_ema_state is None:
         fov_ema_state = {
             "lifecycle_version": FOV_EMA_LIFECYCLE_VERSION,
@@ -1936,6 +2105,9 @@ def _full_training_state(
         "lambda_cost_after_episode_log": list(
             lambda_cost_after_episode_log
         ),
+        "mu_delay_used_log": list(mu_delay_used_log),
+        "mu_delay_after_episode_log": list(mu_delay_after_episode_log),
+        "td3_delay_cost_state": copy.deepcopy(td3_delay_cost_state),
         "fov_ema_state": copy.deepcopy(fov_ema_state),
         "sr_route_state": copy.deepcopy(sr_route_state),
         "training_history_rows": list(training_history_rows),
@@ -2849,6 +3021,15 @@ def train(
     ):
         raise ValueError("paper evaluation overrides are unavailable during training")
     resolved_evaluation = _normalize_evaluation_overrides(evaluation_overrides)
+    latest_injection_time = max(
+        0.0,
+        float(config.episode_seconds)
+        - max(resolved_evaluation["task_deadlines_seconds"].values()),
+    )
+    resolved_evaluation["packet_injection_cutoff_seconds"] = min(
+        float(resolved_evaluation["packet_injection_cutoff_seconds"]),
+        latest_injection_time,
+    )
     requested_snapshot_times = tuple(
         sorted({float(value) for value in (trajectory_snapshot_times or ())})
     )
@@ -3376,6 +3557,7 @@ def train(
 
     dinkelbach_state = DinkelbachBlockState.from_config(config)
     lambda_ee = float(dinkelbach_state.current_lambda)
+    td3_delay_cost_state = TD3DelayCostState.from_config(config)
     if loaded_checkpoint_metadata is not None and method_spec.uses_dinkelbach:
         checkpoint_experiment = loaded_checkpoint_metadata["experiment"]
         dinkelbach_state = DinkelbachBlockState.from_training_state(
@@ -3386,6 +3568,12 @@ def train(
             ),
         )
         lambda_ee = float(dinkelbach_state.current_lambda)
+    if loaded_checkpoint_metadata is not None:
+        td3_delay_cost_state = TD3DelayCostState.from_training_state(
+            loaded_checkpoint_metadata.get("experiment") or {},
+            config,
+            require_state=False,
+        )
     start_episode = 0
     reward_log = []
     delivered_log = []
@@ -3398,6 +3586,8 @@ def train(
     routing_epsilon_log = []
     lambda_cost_used_log = []
     lambda_cost_after_episode_log = []
+    mu_delay_used_log = []
+    mu_delay_after_episode_log = []
     episode_metrics = []
     sr_movement_diagnostics = []
     sr_movement_episode_summaries = []
@@ -3507,6 +3697,27 @@ def train(
         lambda_after_episode_log = list(
             training_state["lambda_after_episode_log"]
         )
+        td3_delay_cost_state = TD3DelayCostState.from_training_state(
+            training_state,
+            config,
+            require_state=bool(config.td3_delay_cost_enabled),
+        )
+        mu_delay_used_log = list(
+            training_state.get("mu_delay_used_log", [0.0] * start_episode)
+        )
+        mu_delay_after_episode_log = list(
+            training_state.get(
+                "mu_delay_after_episode_log", [0.0] * start_episode
+            )
+        )
+        if not (
+            len(mu_delay_used_log)
+            == len(mu_delay_after_episode_log)
+            == start_episode
+        ):
+            raise RuntimeError(
+                "TD3 delay-cost multiplier history is inconsistent with resume episode"
+            )
         total_joint_transitions = int(training_state["total_joint_transitions"])
         routing_slots_executed = int(training_state["global_routing_slot"])
         td3_noise_log = list(training_state["td3_noise_log"])
@@ -3797,6 +4008,11 @@ def train(
         first_discovery_time_by_roi_s = {}
         env.lambda_EE_global = float(lambda_ee)
         episode_lambda = float(lambda_ee)
+        episode_mu_delay = float(td3_delay_cost_state.current_mu_delay)
+        episode_deadline_eligible_count = 0
+        episode_deadline_violated_count = 0
+        episode_normalized_delay_cost = 0.0
+        episode_weighted_delay_cost = 0.0
         episode_delivered_mbits = 0.0
         episode_energy = 0.0
         episode_reward = 0.0
@@ -4471,17 +4687,37 @@ def train(
             deadline_window_counts = packet_engine.deadline_window_qos_counts(
                 float(interval), float(interval + 1)
             )
+            interval_deadline_eligible = int(
+                deadline_window_counts["eligible_packets"]
+            )
+            interval_deadline_violated = int(
+                deadline_window_counts["violated_packets"]
+            )
+            interval_normalized_delay_cost = (
+                interval_deadline_violated
+                / float(td3_delay_cost_state.cost_scale_packets)
+            )
+            interval_weighted_delay_cost = (
+                episode_mu_delay * interval_normalized_delay_cost
+                if td3_delay_cost_state.enabled
+                else 0.0
+            )
+            episode_deadline_eligible_count += interval_deadline_eligible
+            episode_deadline_violated_count += interval_deadline_violated
+            episode_normalized_delay_cost += interval_normalized_delay_cost
+            episode_weighted_delay_cost += interval_weighted_delay_cost
             env.record_reassignment_performance_interval(
                 start_time_seconds=float(interval),
                 end_time_seconds=float(interval + 1),
                 delivered_useful_bits=float(interval_delivered_bits),
                 mobility_energy_j=float(interval_energy),
-                deadline_eligible_packets=deadline_window_counts[
-                    "eligible_packets"
-                ],
-                deadline_violated_packets=deadline_window_counts[
-                    "violated_packets"
-                ],
+                deadline_eligible_packets=interval_deadline_eligible,
+                deadline_violated_packets=interval_deadline_violated,
+                mu_delay=episode_mu_delay,
+                delay_cost_scale_packets=(
+                    td3_delay_cost_state.cost_scale_packets
+                ),
+                td3_delay_cost_enabled=td3_delay_cost_state.enabled,
             )
             if done:
                 # Observe the final interval after all of its counters are
@@ -4625,6 +4861,8 @@ def train(
                     potential_shaping=(
                         potential_shaping if method_spec.potential_enabled else None
                     ),
+                    deadline_eligible_count=interval_deadline_eligible,
+                    deadline_violated_count=interval_deadline_violated,
                 )
             global_transition_index = (
                 evaluation_observation_transition_index
@@ -4644,6 +4882,12 @@ def train(
                 task_potential_enabled=method_spec.task_potential_enabled,
                 c10_penalty_enabled=method_spec.c10_penalty_enabled,
                 ratio_objective_reward=ratio_objective_reward,
+                td3_delay_cost_enabled=td3_delay_cost_state.enabled,
+                deadline_violated_count=interval_deadline_violated,
+                mu_delay=episode_mu_delay,
+                delay_cost_scale_packets=(
+                    td3_delay_cost_state.cost_scale_packets
+                ),
             )
             rnd_record = None
             if rnd_explorer is not None and not evaluation:
@@ -4675,7 +4919,11 @@ def train(
                 task_potential_enabled=method_spec.task_potential_enabled,
                 c10_penalty_enabled=method_spec.c10_penalty_enabled,
             )
-            base_movement_reward = interval_reward + applied_penalty
+            base_movement_reward = (
+                interval_reward
+                + applied_penalty
+                + interval_weighted_delay_cost
+            )
             if reward_step_record_sink is not None:
                 reward_step_record_sink(
                     {
@@ -4703,6 +4951,18 @@ def train(
                         "lambda_EE_times_E_move": float(
                             episode_lambda * interval_energy
                         ),
+                        "deadline_eligible_count": interval_deadline_eligible,
+                        "deadline_violated_count": interval_deadline_violated,
+                        "mu_delay": float(episode_mu_delay),
+                        "delay_cost_scale_packets": float(
+                            td3_delay_cost_state.cost_scale_packets
+                        ),
+                        "normalized_delay_cost": float(
+                            interval_normalized_delay_cost
+                        ),
+                        "weighted_delay_cost": float(
+                            interval_weighted_delay_cost
+                        ),
                         "ee_objective_term": float(
                             interval_delivered_mbits
                             - episode_lambda * interval_energy
@@ -4721,7 +4981,13 @@ def train(
                             constraint_penalties["com_range_penalty_mean"]
                         ),
                         "com_weighted_penalty": float(
-                            constraint_penalties["com_range_weighted_penalty"]
+                            constraint_penalties.get(
+                                "com_range_weighted_penalty",
+                                MOVEMENT_CONSTRAINT_WEIGHT_COM
+                                * constraint_penalties[
+                                    "com_range_penalty_mean"
+                                ],
+                            )
                         ),
                         "com_assigned_pair_count": int(
                             constraint_penalties["com_range_sample_count"]
@@ -4861,7 +5127,11 @@ def train(
                 constraint_penalties["com_range_penalty_mean"]
             )
             episode_com_step_weighted_penalty_sum += float(
-                constraint_penalties["com_range_weighted_penalty"]
+                constraint_penalties.get(
+                    "com_range_weighted_penalty",
+                    MOVEMENT_CONSTRAINT_WEIGHT_COM
+                    * constraint_penalties["com_range_penalty_mean"],
+                )
             )
             episode_applied_constraint_penalty_sum += float(applied_penalty)
             if transition_observer is not None:
@@ -4899,6 +5169,21 @@ def train(
                         "lambda_EE_times_energy": float(
                             episode_lambda * interval_energy
                         ),
+                        "deadline_eligible_count": interval_deadline_eligible,
+                        "deadline_violated_count": interval_deadline_violated,
+                        "td3_delay_cost_enabled": bool(
+                            td3_delay_cost_state.enabled
+                        ),
+                        "mu_delay": float(episode_mu_delay),
+                        "delay_cost_scale_packets": float(
+                            td3_delay_cost_state.cost_scale_packets
+                        ),
+                        "normalized_delay_cost": float(
+                            interval_normalized_delay_cost
+                        ),
+                        "weighted_delay_cost": float(
+                            interval_weighted_delay_cost
+                        ),
                         "ee_objective_before_constraints": float(
                             base_movement_reward
                         ),
@@ -4912,9 +5197,13 @@ def train(
                             constraint_penalties["com_range_penalty_mean"]
                         ),
                         "com_weighted_penalty": float(
-                            constraint_penalties[
-                                "com_range_weighted_penalty"
-                            ]
+                            constraint_penalties.get(
+                                "com_range_weighted_penalty",
+                                MOVEMENT_CONSTRAINT_WEIGHT_COM
+                                * constraint_penalties[
+                                    "com_range_penalty_mean"
+                                ],
+                            )
                         ),
                         "ratio_objective_reward": ratio_objective_reward,
                         **constraint_penalties,
@@ -5001,6 +5290,14 @@ def train(
                         intrinsic_reward_fn=rnd_explorer.intrinsic_reward,
                         intrinsic_eta=rnd_explorer.config.eta,
                     )
+                if method_spec.agent == "td3":
+                    update_kwargs.update(
+                        td3_delay_cost_enabled=td3_delay_cost_state.enabled,
+                        mu_delay=episode_mu_delay,
+                        delay_cost_scale_packets=(
+                            td3_delay_cost_state.cost_scale_packets
+                        ),
+                    )
                 movement_agent.update_joint(
                     joint_replay,
                     current_lambda=episode_lambda,
@@ -5055,6 +5352,20 @@ def train(
             episode_system_violation_count,
             episode_system_eligible_packet_count,
         ) = packet_engine.system_qos_counts()
+        if episode_deadline_eligible_count != int(
+            episode_system_eligible_packet_count
+        ):
+            raise AssertionError(
+                "movement deadline-window eligible counts do not conserve the "
+                "authoritative episode system population"
+            )
+        if episode_deadline_violated_count != int(
+            episode_system_violation_count
+        ):
+            raise AssertionError(
+                "movement deadline-window violations do not conserve the "
+                "authoritative episode system violations"
+            )
         (
             episode_routing_stage_violation_count,
             episode_routing_eligible_packet_count,
@@ -5096,6 +5407,16 @@ def train(
             lambda_cost_after_episode_log.append(
                 float(lambda_cost_after_episode)
             )
+        mu_delay_after_episode = float(episode_mu_delay)
+        if not evaluation:
+            mu_delay_after_episode = td3_delay_cost_state.update_after_episode(
+                episode_system_violation_count,
+                episode_system_eligible_packet_count,
+            )
+        else:
+            td3_delay_cost_state.last_update_status = "checkpoint_frozen"
+        mu_delay_used_log.append(float(episode_mu_delay))
+        mu_delay_after_episode_log.append(float(mu_delay_after_episode))
         if packet_outcome_mode != PACKET_OUTCOME_MODE_DISABLED:
             packet_outcome_record = packet_outcome_episode_record(
                 scenario_id,
@@ -5113,7 +5434,7 @@ def train(
             trajectory_artifacts.append(
                 {
                     "schema_version": (
-                        "uav-hrl-trajectory-artifact-v4-reassignment-attempts-terminal-observation"
+                        "uav-hrl-trajectory-artifact-v5-interval-performance-delay-cost"
                     ),
                     "scenario_id": scenario_id,
                     "environment_width_m": int(env.env_width),
@@ -5409,6 +5730,9 @@ def train(
                 ),
                 "task_assignment_history": copy.deepcopy(
                     env.assignment_history
+                ),
+                "performance_interval_history": copy.deepcopy(
+                    env.performance_interval_history
                 ),
                 "performance_reassignment_history": copy.deepcopy(
                     env.performance_reassignment_history
@@ -5834,6 +6158,33 @@ def train(
                     else "checkpoint_frozen" if method_spec.routing == "safe_ddqn"
                     else None
                 ),
+                "td3_delay_cost_enabled": bool(
+                    td3_delay_cost_state.enabled
+                ),
+                "td3_delay_cost_contract_version": (
+                    TD3_DELAY_COST_CONTRACT_VERSION
+                ),
+                "mu_delay_used": float(episode_mu_delay),
+                "mu_delay_after_episode": float(mu_delay_after_episode),
+                "mu_delay_update_status": str(
+                    td3_delay_cost_state.last_update_status
+                ),
+                "td3_delay_cost_scale_packets": float(
+                    td3_delay_cost_state.cost_scale_packets
+                ),
+                "td3_delay_cost_eta": float(td3_delay_cost_state.eta_delay),
+                "td3_delay_cost_target_probability": float(
+                    td3_delay_cost_state.target_probability
+                ),
+                "td3_delay_raw_violation_cost_sum": int(
+                    episode_deadline_violated_count
+                ),
+                "td3_delay_normalized_cost_sum": float(
+                    episode_normalized_delay_cost
+                ),
+                "td3_delay_weighted_cost_sum": float(
+                    episode_weighted_delay_cost
+                ),
                 "movement_base_reward_sum": float(
                     episode_base_movement_reward
                 ),
@@ -5864,6 +6215,22 @@ def train(
                     ),
                     "actual_applied_constraint_penalty_sum": float(
                         episode_applied_constraint_penalty_sum
+                    ),
+                    "deadline_eligible_count": int(
+                        episode_deadline_eligible_count
+                    ),
+                    "deadline_violated_count": int(
+                        episode_deadline_violated_count
+                    ),
+                    "mu_delay": float(episode_mu_delay),
+                    "delay_cost_scale_packets": float(
+                        td3_delay_cost_state.cost_scale_packets
+                    ),
+                    "normalized_delay_cost_sum": float(
+                        episode_normalized_delay_cost
+                    ),
+                    "weighted_delay_cost_sum": float(
+                        episode_weighted_delay_cost
                     ),
                     "final_movement_reward_sum": float(
                         episode_final_movement_reward
@@ -6214,6 +6581,7 @@ def train(
                         if method_spec.uses_dinkelbach
                         else {"active": False, "update_count": 0}
                     ),
+                    "td3_delay_cost_state": td3_delay_cost_state.metadata(),
                     "formal_config": formal_config,
                 },
                 routing_lifecycle_state=(
@@ -6272,6 +6640,9 @@ def train(
                     lambda_cost_after_episode_log=(
                         lambda_cost_after_episode_log
                     ),
+                    mu_delay_used_log=mu_delay_used_log,
+                    mu_delay_after_episode_log=mu_delay_after_episode_log,
+                    td3_delay_cost_state=td3_delay_cost_state.metadata(),
                     fov_ema_state=packet_engine.fov_ema_state(),
                     sr_route_state=env.sr_route_state(),
                     routing_lifecycle_state=(
@@ -6325,6 +6696,7 @@ def train(
                         if method_spec.uses_dinkelbach
                         else {"active": False, "update_count": 0}
                     ),
+                    "td3_delay_cost_state": td3_delay_cost_state.metadata(),
                     "formal_config": formal_config,
                 },
                 keep_last=config.full_resume_keep_last,
@@ -6612,6 +6984,9 @@ def train(
         ),
         "lambda_cost_used_log": lambda_cost_used_log,
         "lambda_cost_after_episode_log": lambda_cost_after_episode_log,
+        "mu_delay_used_log": mu_delay_used_log,
+        "mu_delay_after_episode_log": mu_delay_after_episode_log,
+        "td3_delay_cost_state": td3_delay_cost_state.metadata(),
         "fov_ema_state": packet_engine.fov_ema_state(),
         "sr_route_state": env.sr_route_state(),
         "channel_lifecycle_state": env.channel_state_dict(),
@@ -6864,6 +7239,7 @@ def train(
             "reward_step_records_enabled": bool(
                 reward_step_record_sink is not None
             ),
+            "td3_delay_cost_state": td3_delay_cost_state.metadata(),
             "reward_step_record_schema_version": (
                 REWARD_STEP_RECORD_SCHEMA_VERSION
             ),
