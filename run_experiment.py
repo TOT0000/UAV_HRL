@@ -28,6 +28,7 @@ from experiment_config import (
     ROI_COUNT_MIN,
     ROUTING_WARMUP_TRANSITIONS,
     TASK_REASSIGNMENT_TRIGGER_MODES,
+    TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC,
     TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
     TD3_DELAY_COST_ETA,
     TD3_DELAY_COST_SCALE_PACKETS,
@@ -36,6 +37,7 @@ from experiment_config import (
     comparison_method_configuration,
     movement_agent_configuration,
     routing_agent_configuration,
+    normalize_task_reassignment_interval_seconds,
     normalize_task_reassignment_trigger_mode,
 )
 from experiment_paths import run_state_for_exception, write_run_status
@@ -361,20 +363,38 @@ def _task_reassignment_event_rows(episode_row):
     episode = int(episode_row["episode"])
     scenario_id = episode_row.get("scenario_id")
     mode = str(episode_row["task_reassignment_trigger_mode"])
+    interval_seconds = episode_row.get(
+        "task_reassignment_interval_seconds"
+    )
     rows = []
     for event_index, event in enumerate(
         episode_row.get("task_assignment_history") or ()
     ):
+        triggers = event.get("triggers", [])
+        periodic_trigger = next(
+            (
+                trigger
+                for trigger in triggers
+                if trigger.get("event") == "fixed_interval_reassignment"
+            ),
+            None,
+        )
         rows.append(
             {
                 "schema_version": TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION,
                 "episode": episode,
                 "scenario_id": scenario_id,
                 "task_reassignment_trigger_mode": mode,
+                "task_reassignment_interval_seconds": interval_seconds,
                 "event_index": int(event_index),
                 "assignment_invocation": int(event["invocation"]),
                 "time_seconds": float(event["time_seconds"]),
-                "triggers": event.get("triggers", []),
+                "scheduled_time_seconds": (
+                    float(periodic_trigger["scheduled_time_seconds"])
+                    if periodic_trigger is not None
+                    else None
+                ),
+                "triggers": triggers,
                 "trigger_reasons": event.get("trigger_reasons", []),
                 "performance_windows": event.get("performance_windows"),
                 "observed_performance_reasons": event.get(
@@ -504,6 +524,9 @@ def _movement_performance_episode_row(episode_row):
         "task_reassignment_trigger_mode": episode_row.get(
             "task_reassignment_trigger_mode",
             DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+        ),
+        "task_reassignment_interval_seconds": episode_row.get(
+            "task_reassignment_interval_seconds"
         ),
         "td3_delay_cost_enabled": bool(
             episode_row.get("td3_delay_cost_enabled", False)
@@ -931,6 +954,20 @@ def _roi_count(value):
     return value
 
 
+def _positive_integer_seconds(value):
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            "must be a positive integer number of simulated seconds"
+        ) from exc
+    if not np.isfinite(numeric) or numeric <= 0.0 or not numeric.is_integer():
+        raise argparse.ArgumentTypeError(
+            "must be a positive integer number of simulated seconds"
+        )
+    return int(numeric)
+
+
 def _add_training_options(parser):
     parser.add_argument("--episodes", type=int)
     parser.add_argument("--seed", type=int)
@@ -952,6 +989,12 @@ def _add_training_options(parser):
         choices=TASK_REASSIGNMENT_TRIGGER_MODES,
         default=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
         help="full-assignment trigger mode (default: new_roi_only)",
+    )
+    parser.add_argument(
+        "--task-reassignment-interval-seconds",
+        type=_positive_integer_seconds,
+        default=None,
+        help="required origin-anchored interval for new_roi_periodic",
     )
     parser.add_argument(
         "--td3-delay-cost",
@@ -1075,6 +1118,12 @@ def build_parser():
         default=None,
         help="optional exact-resume assertion; omission restores the saved mode",
     )
+    resume.add_argument(
+        "--task-reassignment-interval-seconds",
+        type=_positive_integer_seconds,
+        default=None,
+        help="optional exact-resume assertion for a saved periodic run",
+    )
     resume.add_argument("--record-reward-steps", action="store_true")
     resume.add_argument(
         "--mutual-next-hop-guard",
@@ -1109,7 +1158,13 @@ def build_parser():
     evaluate.add_argument(
         "--task-reassignment-trigger-mode",
         choices=TASK_REASSIGNMENT_TRIGGER_MODES,
-        default=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+        default=None,
+        help="optional evaluation override; omission restores the source run",
+    )
+    evaluate.add_argument(
+        "--task-reassignment-interval-seconds",
+        type=_positive_integer_seconds,
+        default=None,
     )
     evaluate.add_argument("--record-reward-steps", action="store_true")
     evaluate.add_argument(
@@ -1321,7 +1376,9 @@ def _training_config_from_resolved(resolved, **overrides):
     return TrainingConfig(**values)
 
 
-def _restore_resume_task_reassignment_mode(resolved, requested_mode=None):
+def _restore_resume_task_reassignment_mode(
+    resolved, requested_mode=None, requested_interval_seconds=None
+):
     """Restore the run's actual policy; pre-field runs used sustained outage."""
 
     training_config = resolved.get("training_config")
@@ -1343,11 +1400,81 @@ def _restore_resume_task_reassignment_mode(resolved, requested_mode=None):
             "resume task-reassignment trigger mode conflicts with the saved run: "
             f"saved={saved}, requested={requested}"
         )
+    saved_interval = resolved.get("task_reassignment_interval_seconds")
+    if saved_interval is None:
+        saved_interval = training_config.get(
+            "task_reassignment_interval_seconds"
+        )
+    saved_interval = normalize_task_reassignment_interval_seconds(
+        saved_interval,
+        mode=saved,
+    )
+    if requested_interval_seconds is not None:
+        requested_interval = normalize_task_reassignment_interval_seconds(
+            requested_interval_seconds,
+            mode=saved,
+        )
+        if requested_interval != saved_interval:
+            raise RuntimeError(
+                "resume task-reassignment interval conflicts with the saved run: "
+                f"saved={saved_interval}, requested={requested_interval}"
+            )
     # Upgrade old resolved metadata in memory before constructing TrainingConfig.
     # This is provenance restoration, not a change to the checkpoint contract.
     resolved["task_reassignment_trigger_mode"] = saved
     training_config["task_reassignment_trigger_mode"] = saved
+    resolved["task_reassignment_interval_seconds"] = saved_interval
+    training_config["task_reassignment_interval_seconds"] = saved_interval
     return saved
+
+
+def _resolve_evaluation_task_reassignment_settings(
+    resolved,
+    *,
+    requested_mode=None,
+    requested_interval_seconds=None,
+):
+    """Restore run provenance unless evaluation explicitly overrides it."""
+
+    training_config = resolved.get("training_config") or {}
+    saved_mode = resolved.get("task_reassignment_trigger_mode")
+    if saved_mode is None:
+        saved_mode = training_config.get("task_reassignment_trigger_mode")
+    if saved_mode is None:
+        saved_mode = TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+    saved_mode = normalize_task_reassignment_trigger_mode(saved_mode)
+    saved_interval = resolved.get("task_reassignment_interval_seconds")
+    if saved_interval is None:
+        saved_interval = training_config.get(
+            "task_reassignment_interval_seconds"
+        )
+    saved_interval = normalize_task_reassignment_interval_seconds(
+        saved_interval,
+        mode=saved_mode,
+    )
+
+    if requested_mode is None:
+        mode = saved_mode
+        interval = saved_interval
+    else:
+        mode = normalize_task_reassignment_trigger_mode(requested_mode)
+        interval_candidate = requested_interval_seconds
+        if (
+            interval_candidate is None
+            and mode == TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC
+            and saved_mode == mode
+        ):
+            interval_candidate = saved_interval
+        interval = normalize_task_reassignment_interval_seconds(
+            interval_candidate,
+            mode=mode,
+        )
+    if requested_mode is None and requested_interval_seconds is not None:
+        interval = normalize_task_reassignment_interval_seconds(
+            requested_interval_seconds,
+            mode=mode,
+        )
+    return mode, interval
 
 
 def _base_resolved(run_dir, method, manifest, config, values, args, git_sha):
@@ -1376,6 +1503,9 @@ def _base_resolved(run_dir, method, manifest, config, values, args, git_sha):
         "mutual_next_hop_guard": args.mutual_next_hop_guard,
         "task_reassignment_trigger_mode": (
             args.task_reassignment_trigger_mode
+        ),
+        "task_reassignment_interval_seconds": (
+            args.task_reassignment_interval_seconds
         ),
         "task_reassignment_event_artifact": {
             "schema_version": TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION,
@@ -1551,6 +1681,9 @@ def run(args):
         ),
         task_reassignment_trigger_mode=(
             args.task_reassignment_trigger_mode
+        ),
+        task_reassignment_interval_seconds=(
+            args.task_reassignment_interval_seconds
         ),
         td3_delay_cost_enabled=(
             None
@@ -1759,6 +1892,7 @@ def run_resume(args):
     saved_reassignment_mode = _restore_resume_task_reassignment_mode(
         resolved,
         getattr(args, "task_reassignment_trigger_mode", None),
+        getattr(args, "task_reassignment_interval_seconds", None),
     )
     resolved.setdefault(
         "task_reassignment_event_artifact",
@@ -2237,6 +2371,14 @@ def _write_evaluation_plots(output_dir, rows):
 
 def run_evaluate(args):
     run_dir, resolved, method, training_manifest = _load_run_context(args.run_directory)
+    (
+        evaluation_reassignment_mode,
+        evaluation_reassignment_interval_seconds,
+    ) = _resolve_evaluation_task_reassignment_settings(
+        resolved,
+        requested_mode=args.task_reassignment_trigger_mode,
+        requested_interval_seconds=args.task_reassignment_interval_seconds,
+    )
     checkpoint_required = bool(method.learns_movement or method.learns_routing)
     explicit_checkpoint_episode = args.checkpoint_episode is not None
     if explicit_checkpoint_episode and not checkpoint_required:
@@ -2363,7 +2505,10 @@ def run_evaluate(args):
         enable_csv=False,
         random_seed=int(resolved["seed"]),
         task_reassignment_trigger_mode=(
-            args.task_reassignment_trigger_mode
+            evaluation_reassignment_mode
+        ),
+        task_reassignment_interval_seconds=(
+            evaluation_reassignment_interval_seconds
         ),
     )
     result = train(
@@ -2419,6 +2564,27 @@ def run_evaluate(args):
         == FORMAL_EXPERIMENT_DEFAULTS["evaluation_episodes_per_trained_seed"]
         and episode_seconds == FORMAL_EXPERIMENT_DEFAULTS["episode_seconds"]
     )
+    evaluation_reassignment_rows = [
+        event
+        for evaluation_episode, episode_row in enumerate(
+            result["episode_metrics"], start=1
+        )
+        for event in _task_reassignment_event_rows(
+            {
+                **episode_row,
+                "episode": int(
+                    episode_row.get("episode", evaluation_episode)
+                ),
+            }
+        )
+    ]
+    evaluation_reassignment_path = (
+        output_dir / TASK_REASSIGNMENT_EVENT_FILENAME
+    )
+    _replace_task_reassignment_events(
+        evaluation_reassignment_path,
+        evaluation_reassignment_rows,
+    )
     metadata = {
         **result["run_metadata"],
         "source_run_directory": str(run_dir),
@@ -2436,6 +2602,12 @@ def run_evaluate(args):
         "formal_evaluation": formal_evaluation,
         "smoke_evaluation": bool(args.smoke),
         "reward_step_records": reward_step_records,
+        "task_reassignment_event_artifact": {
+            "schema_version": TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION,
+            "format": "jsonl",
+            "path": str(evaluation_reassignment_path.resolve()),
+            "row_count": len(evaluation_reassignment_rows),
+        },
         "evaluation_purpose": (
             "formal_checkpoint_evaluation"
             if formal_evaluation and checkpoint_required
@@ -2462,7 +2634,12 @@ def run_evaluate(args):
         output_dir,
         result["episode_metrics"],
         metadata,
+        episode_context_columns=(
+            "task_reassignment_trigger_mode",
+            "task_reassignment_interval_seconds",
+        ),
     )
+    paths["task_reassignment_events"] = evaluation_reassignment_path
     plot_paths = _write_evaluation_plots(output_dir, result["episode_metrics"])
     print(json.dumps({"evaluation_directory": str(output_dir), "outputs": {key: str(value) for key, value in paths.items()}, "plots": plot_paths}))
     return 0

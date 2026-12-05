@@ -157,14 +157,16 @@ ASSIGNMENT_CONTRACT_VERSION = (
 TASK_REASSIGNMENT_TRIGGER_PERFORMANCE = "performance_degradation"
 TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE = "sustained_com_outage"
 TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY = "new_roi_only"
+TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC = "new_roi_periodic"
 TASK_REASSIGNMENT_TRIGGER_MODES = (
     TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY,
+    TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC,
     TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
     TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
 )
 DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE = TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY
 TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION = (
-    "initial-and-new-roi-only-default-with-observed-diagnostic-windows-v3"
+    "initial-new-roi-and-optional-origin-anchored-periodic-v4"
 )
 TASK_REASSIGNMENT_PERFORMANCE_WINDOW_SECONDS = 10.0
 TASK_REASSIGNMENT_EE_RETAINED_FRACTION = 0.90
@@ -176,6 +178,8 @@ def normalize_task_reassignment_trigger_mode(value):
     aliases = {
         "new_roi": TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY,
         "roi_only": TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY,
+        "new_roi_periodic": TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC,
+        "roi_periodic": TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC,
         "performance": TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
         "system_performance": TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
         "outage": TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
@@ -188,6 +192,41 @@ def normalize_task_reassignment_trigger_mode(value):
             f"{TASK_REASSIGNMENT_TRIGGER_MODES}, got {value!r}"
         )
     return mode
+
+
+def normalize_task_reassignment_interval_seconds(value, *, mode):
+    """Validate the origin-anchored periodic schedule configuration."""
+
+    normalized_mode = normalize_task_reassignment_trigger_mode(mode)
+    if value is None:
+        if normalized_mode == TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC:
+            raise ValueError(
+                "new_roi_periodic requires task_reassignment_interval_seconds"
+            )
+        return None
+    if isinstance(value, bool):
+        raise ValueError(
+            "task_reassignment_interval_seconds must be a positive integer number of seconds"
+        )
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "task_reassignment_interval_seconds must be a positive integer number of seconds"
+        ) from exc
+    if (
+        not math.isfinite(numeric)
+        or numeric <= 0.0
+        or not numeric.is_integer()
+    ):
+        raise ValueError(
+            "task_reassignment_interval_seconds must be a positive integer number of seconds"
+        )
+    if normalized_mode != TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC:
+        raise ValueError(
+            "task_reassignment_interval_seconds is only valid with new_roi_periodic"
+        )
+    return int(numeric)
 ASSIGNMENT_FLOW_BY_STRATEGY = MappingProxyType(
     {
         "k_km": (

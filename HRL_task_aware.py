@@ -116,6 +116,7 @@ from experiment_config import (
     comparison_method_configuration,
     routing_agent_configuration,
     resolve_method_training_config,
+    normalize_task_reassignment_interval_seconds,
     normalize_task_reassignment_trigger_mode,
 )
 from movement_agents import create_movement_agent, sample_random_joint_action
@@ -398,6 +399,7 @@ class TrainingConfig:
     task_reassignment_trigger_mode: str = (
         DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE
     )
+    task_reassignment_interval_seconds: int | None = None
     td3_delay_cost_enabled: bool | None = None
     td3_delay_cost_scale_packets: float = TD3_DELAY_COST_SCALE_PACKETS
     td3_delay_cost_eta: float = TD3_DELAY_COST_ETA
@@ -435,6 +437,12 @@ class TrainingConfig:
         self.task_reassignment_trigger_mode = (
             normalize_task_reassignment_trigger_mode(
                 self.task_reassignment_trigger_mode
+            )
+        )
+        self.task_reassignment_interval_seconds = (
+            normalize_task_reassignment_interval_seconds(
+                self.task_reassignment_interval_seconds,
+                mode=self.task_reassignment_trigger_mode,
             )
         )
         bounded = self.packet_outcome_artifact_mode == PACKET_OUTCOME_MODE_BOUNDED
@@ -3070,6 +3078,9 @@ def train(
         method_spec,
         task_reassignment_trigger_mode=(
             config.task_reassignment_trigger_mode
+        ),
+        task_reassignment_interval_seconds=(
+            config.task_reassignment_interval_seconds
         ),
     )
     # Formal execution initializes interval zero only after the canonical
@@ -5725,6 +5736,9 @@ def train(
                 "task_reassignment_trigger_mode": (
                     env.task_reassignment_trigger_mode
                 ),
+                "task_reassignment_interval_seconds": (
+                    env.task_reassignment_interval_seconds
+                ),
                 "task_reassignment_metadata": copy.deepcopy(
                     env.assignment_metadata()["task_reassignment_trigger"]
                 ),
@@ -7106,9 +7120,13 @@ def train(
             "task_reassignment_trigger_mode": (
                 env.task_reassignment_trigger_mode
             ),
+            "task_reassignment_interval_seconds": (
+                env.task_reassignment_interval_seconds
+            ),
             "task_reassignment_trigger_metadata": {
                 "contract_version": TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION,
                 "mode": env.task_reassignment_trigger_mode,
+                "interval_seconds": env.task_reassignment_interval_seconds,
             },
             "sr_speed_override_mps": resolved_evaluation["sr_speed_mps"],
             "sr_update_seconds": float(env.sr_update_seconds),

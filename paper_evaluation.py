@@ -44,8 +44,10 @@ from experiment_config import (
     PRODUCTION_PACKET_INJECTION_CUTOFF_SECONDS,
     PRODUCTION_EPISODE_HORIZON_SECONDS,
     PRODUCTION_TASK_DEADLINE_SECONDS,
+    TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC,
     TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
     comparison_method_configuration,
+    normalize_task_reassignment_interval_seconds,
     normalize_task_reassignment_trigger_mode,
 )
 from visual_sensing import VISUAL_SENSING_CONTRACT_VERSION, visual_sensing_metadata
@@ -754,11 +756,66 @@ def _no_checkpoint_context(method, evaluation_seed, run_directory):
     }
 
 
+def _resolve_reassignment_evaluation_settings(
+    context,
+    *,
+    requested_mode=None,
+    requested_interval_seconds=None,
+):
+    resolved = context.get("resolved") or {}
+    training_config = resolved.get("training_config") or {}
+    saved_mode = resolved.get("task_reassignment_trigger_mode")
+    if saved_mode is None:
+        saved_mode = training_config.get("task_reassignment_trigger_mode")
+    if saved_mode is None:
+        checkpoint_required = context.get("checkpoint_required")
+        if checkpoint_required is None:
+            checkpoint_required = context.get("checkpoint") is not None
+        saved_mode = (
+            TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE
+            if checkpoint_required
+            else DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE
+        )
+    saved_mode = normalize_task_reassignment_trigger_mode(saved_mode)
+    saved_interval = resolved.get("task_reassignment_interval_seconds")
+    if saved_interval is None:
+        saved_interval = training_config.get(
+            "task_reassignment_interval_seconds"
+        )
+    saved_interval = normalize_task_reassignment_interval_seconds(
+        saved_interval,
+        mode=saved_mode,
+    )
+    if requested_mode is None:
+        mode = saved_mode
+        interval = saved_interval
+    else:
+        mode = normalize_task_reassignment_trigger_mode(requested_mode)
+        interval_candidate = requested_interval_seconds
+        if (
+            interval_candidate is None
+            and mode == TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC
+            and saved_mode == mode
+        ):
+            interval_candidate = saved_interval
+        interval = normalize_task_reassignment_interval_seconds(
+            interval_candidate,
+            mode=mode,
+        )
+    if requested_mode is None and requested_interval_seconds is not None:
+        interval = normalize_task_reassignment_interval_seconds(
+            requested_interval_seconds,
+            mode=mode,
+        )
+    return mode, interval
+
+
 def _evaluation_config(
     episodes,
     episode_seconds,
     seed,
     task_reassignment_trigger_mode=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+    task_reassignment_interval_seconds=None,
 ):
     return TrainingConfig(
         total_episodes=int(episodes),
@@ -775,6 +832,9 @@ def _evaluation_config(
         collect_packet_outcomes=False,
         packet_outcome_artifact_mode=PACKET_OUTCOME_MODE_STREAMING,
         task_reassignment_trigger_mode=task_reassignment_trigger_mode,
+        task_reassignment_interval_seconds=(
+            task_reassignment_interval_seconds
+        ),
     )
 
 
@@ -856,6 +916,7 @@ def _evaluation_config_fingerprint(
     *,
     evaluation_routing_strategy=None,
     task_reassignment_trigger_mode=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+    task_reassignment_interval_seconds=None,
 ):
     deployment = _manifest_deployment_provenance(manifest)
     payload = {
@@ -876,6 +937,12 @@ def _evaluation_config_fingerprint(
         # field existed.  Preserve that identity while distinguishing the new
         # performance-triggered runtime.
         payload["task_reassignment_trigger_mode"] = normalized_reassignment_mode
+    normalized_interval = normalize_task_reassignment_interval_seconds(
+        task_reassignment_interval_seconds,
+        mode=normalized_reassignment_mode,
+    )
+    if normalized_interval is not None:
+        payload["task_reassignment_interval_seconds"] = normalized_interval
     if deployment:
         payload.update(
             {
@@ -942,17 +1009,17 @@ def run_paper_evaluation(
     collect_search_diagnostics=False,
     routing_loop_diagnostics=None,
     mutual_next_hop_guard=True,
-    task_reassignment_trigger_mode=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+    task_reassignment_trigger_mode=None,
+    task_reassignment_interval_seconds=None,
 ):
     from mutual_next_hop_guard import (
         evaluation_routing_strategy_info,
         normalize_mutual_next_hop_guard,
     )
 
-    task_reassignment_trigger_mode = (
-        normalize_task_reassignment_trigger_mode(
-            task_reassignment_trigger_mode
-        )
+    requested_reassignment_mode = task_reassignment_trigger_mode
+    requested_reassignment_interval_seconds = (
+        task_reassignment_interval_seconds
     )
     mutual_next_hop_guard = normalize_mutual_next_hop_guard(
         mutual_next_hop_guard
@@ -1087,6 +1154,16 @@ def run_paper_evaluation(
         if checkpoint_required
         else _no_checkpoint_context(method, requested_manifest_seed, run_directory)
     )
+    (
+        task_reassignment_trigger_mode,
+        task_reassignment_interval_seconds,
+    ) = _resolve_reassignment_evaluation_settings(
+        context,
+        requested_mode=requested_reassignment_mode,
+        requested_interval_seconds=(
+            requested_reassignment_interval_seconds
+        ),
+    )
     training_run_status_metadata = {
         field: context.get(field)
         for field in TRAINING_CHECKPOINT_EVALUATION_FIELDS
@@ -1161,6 +1238,9 @@ def run_paper_evaluation(
             "mutual_next_hop_guard": evaluation_routing_strategy,
             "mutual_next_hop_guard_enabled": bool(mutual_next_hop_guard),
             "task_reassignment_trigger_mode": task_reassignment_trigger_mode,
+            "task_reassignment_interval_seconds": (
+                task_reassignment_interval_seconds
+            ),
             "evaluation_routing_strategy_version": evaluation_routing_strategy[
                 "strategy_version"
             ],
@@ -1324,6 +1404,9 @@ def run_paper_evaluation(
             manifest,
             evaluation_routing_strategy=evaluation_routing_strategy,
             task_reassignment_trigger_mode=task_reassignment_trigger_mode,
+            task_reassignment_interval_seconds=(
+                task_reassignment_interval_seconds
+            ),
         )
         deployment_provenance = _manifest_deployment_provenance(manifest)
         fixed_num_gt = point.get("fixed_num_gt")
@@ -1354,6 +1437,7 @@ def run_paper_evaluation(
                     point_seconds,
                     context["training_seed"],
                     task_reassignment_trigger_mode,
+                    task_reassignment_interval_seconds,
                 ),
                 scenario_manifest=manifest,
                 method_spec=method,
@@ -1418,6 +1502,9 @@ def run_paper_evaluation(
         episode_strategy_fields = {
             "mutual_next_hop_guard_enabled": bool(mutual_next_hop_guard),
             "task_reassignment_trigger_mode": task_reassignment_trigger_mode,
+            "task_reassignment_interval_seconds": (
+                task_reassignment_interval_seconds
+            ),
             "evaluation_routing_strategy_version": evaluation_routing_strategy[
                 "strategy_version"
             ],
@@ -1586,6 +1673,8 @@ def run_paper_evaluation(
             run_metadata,
             episode_context_columns=(
                 "mutual_next_hop_guard_enabled",
+                "task_reassignment_trigger_mode",
+                "task_reassignment_interval_seconds",
                 "evaluation_routing_strategy_version",
                 "evaluation_routing_strategy_fingerprint",
                 "evaluation_routing_strategy_scope",
@@ -1657,6 +1746,9 @@ def run_paper_evaluation(
                 "evaluation_config_fingerprint": evaluation_config_fingerprint,
                 "mutual_next_hop_guard_enabled": bool(mutual_next_hop_guard),
                 "task_reassignment_trigger_mode": task_reassignment_trigger_mode,
+                "task_reassignment_interval_seconds": (
+                    task_reassignment_interval_seconds
+                ),
                 "evaluation_routing_strategy_version": evaluation_routing_strategy[
                     "strategy_version"
                 ],
@@ -1727,6 +1819,9 @@ def run_paper_evaluation(
                 "evaluation_routing_strategy": evaluation_routing_strategy,
                 "mutual_next_hop_guard_enabled": bool(mutual_next_hop_guard),
                 "task_reassignment_trigger_mode": task_reassignment_trigger_mode,
+                "task_reassignment_interval_seconds": (
+                    task_reassignment_interval_seconds
+                ),
                 "evaluation_routing_strategy_version": evaluation_routing_strategy[
                     "strategy_version"
                 ],
@@ -1901,6 +1996,9 @@ def run_paper_evaluation(
         "mutual_next_hop_guard": evaluation_routing_strategy,
         "mutual_next_hop_guard_enabled": bool(mutual_next_hop_guard),
         "task_reassignment_trigger_mode": task_reassignment_trigger_mode,
+        "task_reassignment_interval_seconds": (
+            task_reassignment_interval_seconds
+        ),
         "evaluation_routing_strategy_version": evaluation_routing_strategy[
             "strategy_version"
         ],

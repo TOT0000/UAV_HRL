@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 
 from evaluation_selection import (
     resolve_checkpoint_episodes,
@@ -10,7 +11,6 @@ from evaluation_selection import (
     resolve_roi_counts,
 )
 from experiment_config import (
-    DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
     FORMAL_EXPERIMENT_DEFAULTS,
     METHOD_REGISTRY,
     MethodSpec,
@@ -29,6 +29,20 @@ COMMUNICATION_RESOURCE_SUITES = {
     "uav_transmit_power_sweep",
 }
 SR_SPEED_SUITE = "sr_speed_sweep"
+
+
+def _positive_integer_seconds(value):
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            "must be a positive integer number of simulated seconds"
+        ) from exc
+    if not math.isfinite(numeric) or numeric <= 0.0 or not numeric.is_integer():
+        raise argparse.ArgumentTypeError(
+            "must be a positive integer number of simulated seconds"
+        )
+    return int(numeric)
 
 
 def build_parser():
@@ -55,7 +69,13 @@ def build_parser():
     parser.add_argument(
         "--task-reassignment-trigger-mode",
         choices=TASK_REASSIGNMENT_TRIGGER_MODES,
-        default=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+        default=None,
+        help="optional evaluation override; omission restores the source run",
+    )
+    parser.add_argument(
+        "--task-reassignment-interval-seconds",
+        type=_positive_integer_seconds,
+        default=None,
     )
     episode_horizon = parser.add_mutually_exclusive_group()
     episode_horizon.add_argument("--episode-horizon-s", type=int)
@@ -307,6 +327,9 @@ def main(argv=None):
         mutual_next_hop_guard=args.mutual_next_hop_guard,
         task_reassignment_trigger_mode=(
             args.task_reassignment_trigger_mode
+        ),
+        task_reassignment_interval_seconds=(
+            args.task_reassignment_interval_seconds
         ),
     )
     print(json.dumps(result, ensure_ascii=False))

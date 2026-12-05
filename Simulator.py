@@ -82,9 +82,11 @@ from experiment_config import (
     TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION,
     TASK_REASSIGNMENT_TRIGGER_MODES,
     TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY,
+    TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC,
     TASK_REASSIGNMENT_TRIGGER_PERFORMANCE,
     TASK_REASSIGNMENT_TRIGGER_SUSTAINED_OUTAGE,
     TASK_REASSIGNMENT_VIOLATION_RATE_INCREASE,
+    normalize_task_reassignment_interval_seconds,
     normalize_task_reassignment_trigger_mode,
 )
 from communication_contract import is_within_s2g_range
@@ -360,6 +362,8 @@ class Simulator:
         self.task_reassignment_trigger_mode = (
             DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE
         )
+        self.task_reassignment_interval_seconds = None
+        self._last_periodic_reassignment_schedule_seconds = None
         self.active_episode_index = None
 
     def configure_method(
@@ -367,6 +371,7 @@ class Simulator:
         method_spec,
         *,
         task_reassignment_trigger_mode=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+        task_reassignment_interval_seconds=None,
     ):
         """Install comparison strategies before any episode reset."""
 
@@ -377,6 +382,12 @@ class Simulator:
         self.task_reassignment_trigger_mode = (
             normalize_task_reassignment_trigger_mode(
                 task_reassignment_trigger_mode
+            )
+        )
+        self.task_reassignment_interval_seconds = (
+            normalize_task_reassignment_interval_seconds(
+                task_reassignment_interval_seconds,
+                mode=self.task_reassignment_trigger_mode,
             )
         )
 
@@ -856,6 +867,46 @@ class Simulator:
         observation = self._observe_reassignment_performance(now)
         return self._performance_trigger_from_observation(observation)
 
+    def _periodic_reassignment_trigger(self, now):
+        """Consume one origin-anchored periodic boundary at most once."""
+
+        if (
+            getattr(
+                self,
+                "task_reassignment_trigger_mode",
+                DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
+            )
+            != TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC
+        ):
+            return None
+        interval = getattr(self, "task_reassignment_interval_seconds", None)
+        if interval is None:
+            raise RuntimeError("new_roi_periodic is missing its interval")
+        now = float(now)
+        if not np.isfinite(now) or now <= 0.0:
+            return None
+        schedule_index = int(round(now / float(interval)))
+        if schedule_index <= 0:
+            return None
+        scheduled_time = float(schedule_index * int(interval))
+        if not math.isclose(
+            now, scheduled_time, rel_tol=0.0, abs_tol=1e-12
+        ):
+            return None
+        last = getattr(
+            self, "_last_periodic_reassignment_schedule_seconds", None
+        )
+        if last is not None and scheduled_time <= float(last) + 1e-12:
+            return None
+        self._last_periodic_reassignment_schedule_seconds = scheduled_time
+        return {
+            "event": "fixed_interval_reassignment",
+            "time_seconds": now,
+            "scheduled_time_seconds": scheduled_time,
+            "interval_seconds": int(interval),
+            "schedule_index": schedule_index,
+        }
+
     def _candidate_assignment_is_complete(self, assigner):
         expected = {
             (task.task_type, int(task.target_obj_id))
@@ -1282,6 +1333,9 @@ class Simulator:
             "task_reassignment_trigger": {
                 "contract_version": TASK_REASSIGNMENT_TRIGGER_CONTRACT_VERSION,
                 "mode": self.task_reassignment_trigger_mode,
+                "interval_seconds": getattr(
+                    self, "task_reassignment_interval_seconds", None
+                ),
                 "default_mode": DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
                 "new_roi_discovery_always_triggers": True,
                 "performance_check_interval_seconds": self.sr_update_seconds,
@@ -1295,6 +1349,19 @@ class Simulator:
                 "new_roi_only_trigger_enabled": (
                     self.task_reassignment_trigger_mode
                     == TASK_REASSIGNMENT_TRIGGER_NEW_ROI_ONLY
+                ),
+                "new_roi_periodic_trigger_enabled": (
+                    self.task_reassignment_trigger_mode
+                    == TASK_REASSIGNMENT_TRIGGER_NEW_ROI_PERIODIC
+                ),
+                "periodic_schedule_origin_seconds": 0.0,
+                "periodic_schedule_semantics": "T,2T,3T_without_new_roi_reset",
+                "last_consumed_periodic_schedule_seconds": (
+                    getattr(
+                        self,
+                        "_last_periodic_reassignment_schedule_seconds",
+                        None,
+                    )
                 ),
                 "observed_performance_is_separate_from_trigger_reasons": True,
                 "performance_window_seconds": (
@@ -1686,14 +1753,24 @@ class Simulator:
         performance_trigger = self._performance_trigger_from_observation(
             performance_observation
         )
+        periodic_trigger = self._periodic_reassignment_trigger(boundary_time)
         if self.need_reassign:
-            if performance_trigger is None:
+            boundary_triggers = [
+                trigger
+                for trigger in (performance_trigger, periodic_trigger)
+                if trigger is not None
+            ]
+            if not boundary_triggers:
                 self.assign_tasks(
                     performance_observation=performance_observation
                 )
             else:
                 self.assign_tasks(
-                    trigger=performance_trigger,
+                    trigger=(
+                        boundary_triggers[0]
+                        if len(boundary_triggers) == 1
+                        else boundary_triggers
+                    ),
                     performance_observation=performance_observation,
                 )
             self.need_reassign = False
@@ -1705,6 +1782,12 @@ class Simulator:
         elif performance_trigger is not None:
             self.assign_tasks(
                 trigger=performance_trigger,
+                performance_observation=performance_observation,
+            )
+            assignment_performed = True
+        elif periodic_trigger is not None:
+            self.assign_tasks(
+                trigger=periodic_trigger,
                 performance_observation=performance_observation,
             )
             assignment_performed = True
@@ -2531,6 +2614,7 @@ class Simulator:
         self.performance_reassignment_history = []
         self.performance_interval_history = []
         self._last_full_assignment_time_seconds = None
+        self._last_periodic_reassignment_schedule_seconds = None
         self.last_assignment = None
         self.search_release_time = None
         self.search_release_coverage = None
