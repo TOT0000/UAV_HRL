@@ -3,6 +3,7 @@ import json
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from delay_diagnostics import (
     DelayDiagnosticEpisodeCollector,
@@ -131,7 +132,8 @@ def test_queue_connectivity_loss_is_distinct_from_initially_unreachable():
     env = DiagnosticEnv()
     env.masks[0] = np.array((True, False, False, True))
     collector = DelayDiagnosticEpisodeCollector("lost", 0, "gs_reachable", 3)
-    engine = PacketEngine(3, delay_diagnostic_observer=collector)
+    engine = PacketEngine(3, task_deadlines_seconds={"COM": 0.3, "FOV": 0.3},
+        delay_diagnostic_observer=collector)
     packet = engine.create_packet(0, "COM", 100.0, 0.0)
     _slot(collector, engine, env, 0.0)
     env.masks[0] = np.array((True, False, False, False))
@@ -142,7 +144,8 @@ def test_queue_connectivity_loss_is_distinct_from_initially_unreachable():
 
     env2 = DiagnosticEnv()
     collector2 = DelayDiagnosticEpisodeCollector("initially-down", 0, "gs_reachable", 3)
-    engine2 = PacketEngine(3, delay_diagnostic_observer=collector2)
+    engine2 = PacketEngine(3, task_deadlines_seconds={"COM": 0.3, "FOV": 0.3},
+        delay_diagnostic_observer=collector2)
     packet2 = engine2.create_packet(0, "COM", 100.0, 0.0)
     _slot(collector2, engine2, env2, 0.0)
     engine2._mark_deadline_violation(packet2, 0.3, sender=0)
@@ -316,7 +319,8 @@ def test_writer_reconciles_counts_and_writes_three_artifacts(tmp_path):
     assert (tmp_path / "hol_blocking_events.csv").exists()
 
 
-def test_diagnostics_do_not_change_random_evaluation_or_rng_state():
+@pytest.mark.parametrize("routing_mode", ["gs_reachable", "range_progress"])
+def test_diagnostics_do_not_change_random_evaluation_or_rng_state(routing_mode):
     from experiment_config import MethodSpec
     from HRL_task_aware import TrainingConfig, train
     from scenario_manifest import generate_manifest
@@ -324,7 +328,10 @@ def test_diagnostics_do_not_change_random_evaluation_or_rng_state():
     config = TrainingConfig(
         total_episodes=1,
         mode="custom",
-        episode_seconds=1,
+        episode_seconds=21,
+        routing_mode=routing_mode,
+        task_reassignment_trigger_mode="new_roi_periodic",
+        task_reassignment_interval_seconds=20,
         enable_model_checkpoints=False,
         enable_full_resume=False,
         enable_plots=False,
@@ -337,7 +344,7 @@ def test_diagnostics_do_not_change_random_evaluation_or_rng_state():
         scenario_manifest=manifest,
         method_spec=MethodSpec.parse("kkm_random_action_random_routing"),
         evaluation=True,
-        trajectory_snapshot_times=(1.0,),
+        trajectory_snapshot_times=(1.0, 21.0),
         trajectory_target_uav_id=0,
     )
     without = train(**common)
@@ -351,6 +358,20 @@ def test_diagnostics_do_not_change_random_evaluation_or_rng_state():
     assert (
         with_diagnostics["evaluation_state_fingerprints"]
         == without["evaluation_state_fingerprints"]
+    )
+    for field in (
+        "system_eligible_packets", "system_violated_packets",
+        "system_violation_probability", "task_assignment_history",
+        "performance_interval_history",
+    ):
+        assert with_diagnostics["episode_metrics"][0][field] == without["episode_metrics"][0][field]
+    assert any(
+        event["time_seconds"] == 20.0
+        for event in with_diagnostics["episode_metrics"][0]["task_assignment_history"]
+    )
+    assert (
+        with_diagnostics["trajectory_artifacts"][0]["trajectory_history"]
+        == without["trajectory_artifacts"][0]["trajectory_history"]
     )
     assert len(with_diagnostics["delay_diagnostic_artifacts"]) == 1
 
@@ -390,3 +411,134 @@ def test_pure_random_trajectory_needs_no_checkpoint_and_writes_diagnostics(
     metadata = json.loads((output / "run_metadata.json").read_text())
     assert metadata["delay_diagnostics_enabled"] is True
     assert metadata["checkpoint_required"] is False
+
+
+def test_deadline_snapshot_interpolates_head_state_for_waiting_packet():
+    import pytest
+    env = DiagnosticEnv()
+    env.masks[0] = np.array((True, False, False, True))
+    collector = DelayDiagnosticEpisodeCollector('interpolated-hol', 0, 'gs_reachable', 3)
+    engine = PacketEngine(3, task_deadlines_seconds={'COM': .1, 'FOV': .1},
+        packet_deadline_policy='continue_until_episode_end_v1', delay_diagnostic_observer=collector)
+    head = engine.create_packet(0, 'COM', 50_000., 0.)
+    behind = engine.create_packet(0, 'FOV', 100., 0.)
+    _slot(collector, engine, env, actions={0: 3, 1: 1, 2: 2})
+    engine.serve_event_driven_slot(env, {0: 3, 1: 1, 2: 2}, 0.)
+    rows = {r['packet_id']:r for r in _finish(collector, engine, env, .25)['violated_packets']}
+    assert rows[head['id']]['packet_receiver_lock'] == 3
+    assert rows[head['id']]['hol_hop_bits_sent'] == pytest.approx(10_000.)
+    assert rows[behind['id']]['hol_receiver_lock'] == 3
+    assert rows[behind['id']]['hol_hop_bits_sent'] == pytest.approx(10_000.)
+    assert rows[behind['id']]['hol_remaining_bits'] == pytest.approx(40_000.)
+
+
+def test_route_loss_after_first_deadline_does_not_set_predeadline_flags():
+    env = DiagnosticEnv()
+    env.masks[0] = np.array((True, False, False, True))
+    collector = DelayDiagnosticEpisodeCollector('late-route-loss', 0, 'gs_reachable', 3)
+    engine = PacketEngine(3, task_deadlines_seconds={'COM': .1, 'FOV': .1},
+        delay_diagnostic_observer=collector)
+    packet = engine.create_packet(0, 'COM', 100., 0.)
+    _slot(collector, engine, env, 0.)
+    collector._capture_violation(engine, env, packet, .1, 'deadline_crossing')
+    env.masks[0] = np.array((True, False, False, False))
+    _slot(collector, engine, env, .2)
+    engine._mark_deadline_violation(packet, .3, sender=0)
+    row = _finish(collector, engine, env, .4)['violated_packets'][0]
+    assert not row['lost_mode_route_while_queued_before_violation']
+    assert not row['lost_route_before_first_service']
+    assert row['first_route_loss_time_seconds'] is None
+
+
+def test_recovery_before_a_later_loss_does_not_clear_censoring():
+    env = DiagnosticEnv()
+    collector = DelayDiagnosticEpisodeCollector('recovery-then-loss', 0, 'gs_reachable', 3)
+    engine = PacketEngine(3, task_deadlines_seconds={'COM': .1, 'FOV': .1},
+        delay_diagnostic_observer=collector)
+    packet = engine.create_packet(0, 'COM', 100., 0.)
+    _slot(collector, engine, env, 0.)
+    env.masks[0] = np.array((True, False, False, True))
+    _slot(collector, engine, env, .05)
+    env.masks[0] = np.array((True, False, False, False))
+    _slot(collector, engine, env, .08)
+    engine._mark_deadline_violation(packet, .1, sender=0)
+    row = _finish(collector, engine, env, .1)['violated_packets'][0]
+    assert row['lost_mode_route_while_queued_before_violation']
+    assert row['route_loss_right_censored']
+    assert not row['route_recovered_before_deadline']
+
+
+def test_packet_already_overdue_before_joining_block_is_not_new_downstream_violation():
+    env = DiagnosticEnv()
+    collector = DelayDiagnosticEpisodeCollector('late-arrival', 0, 'gs_reachable', 3)
+    engine = PacketEngine(3, task_deadlines_seconds={'COM': .1, 'FOV': .1},
+        delay_diagnostic_observer=collector)
+    head = engine.create_packet(0, 'COM', 100., 0.)
+    packet = engine.create_packet(1, 'COM', 100., 0.)
+    head['hop_receiver'] = 1
+    head['hop_bits_sent'] = 1.
+    _slot(collector, engine, env, 0.)
+    collector.observe_held_action_packet(dict(packet_id=head['id'], sender_uav_id=0,
+        observation_time_seconds=0.), packet_engine=engine, env=env)
+    collector._capture_violation(engine, env, packet, .1, 'deadline_crossing')
+    engine.uav_queues[1].remove(packet)
+    packet['_queued_uav'] = None
+    engine.enqueue_packet(packet, 0, .15)
+    collector._close_block(0, .2, engine)
+    engine._mark_deadline_violation(packet, .3, sender=0)
+    engine._mark_deadline_violation(head, .3, sender=0)
+    payload = _finish(collector, engine, env, .4)
+    event = payload['blocking_events'][0]
+    assert event['behind_packet_count'] == 1
+    assert event['behind_pre_deadline_exposure_seconds_sum'] == 0.
+    assert event['downstream_violated_packet_count'] == 0
+
+
+def test_enqueue_initializes_connectivity_before_next_slot_selection():
+    env = DiagnosticEnv()
+    env.masks[0] = np.array((True, False, False, True))
+    collector = DelayDiagnosticEpisodeCollector('arrival-state', 0, 'gs_reachable', 3)
+    engine = PacketEngine(3, delay_diagnostic_observer=collector)
+    _slot(collector, engine, env, 0.)
+    packet = engine.create_packet(0, 'COM', 100., .01)
+    segment = collector._current_segments[packet['id']]
+    assert segment['initial_physical_gs_reachable'] is True
+    assert segment['initial_mode_gs_reachable'] is True
+
+
+def test_same_time_topology_change_replaces_provisional_entry_state():
+    env = DiagnosticEnv()
+    env.masks[0] = np.array((True, False, False, True))
+    collector = DelayDiagnosticEpisodeCollector('boundary-arrival', 0, 'gs_reachable', 3)
+    engine = PacketEngine(3, delay_diagnostic_observer=collector)
+    _slot(collector, engine, env, 0.)
+    packet = engine.create_packet(0, 'COM', 100., .25)
+    env.masks[0] = np.array((True, False, False, False))
+    _slot(collector, engine, env, .25)
+    segment = collector._current_segments[packet['id']]
+    assert segment['initial_mode_gs_reachable'] is False
+    assert not segment['lost_route_while_queued']
+
+
+def test_unchanged_topology_does_not_rescan_blocked_backlog():
+    from collections import deque
+    class CountingQueue(deque):
+        visits = 0
+        def __iter__(self):
+            for item in super().__iter__():
+                self.visits += 1
+                yield item
+    env = DiagnosticEnv()
+    collector = DelayDiagnosticEpisodeCollector('bounded-scans', 0, 'gs_reachable', 3)
+    engine = PacketEngine(3, delay_diagnostic_observer=collector)
+    packets = [engine.create_packet(0, 'COM', 100., 0.) for _ in range(100)]
+    queue = CountingQueue(engine.uav_queues[0])
+    engine.uav_queues[0] = queue
+    _slot(collector, engine, env, 0.)
+    for time in [0., .25, .5]:
+        _slot(collector, engine, env, time)
+        collector.observe_held_action_packet(dict(packet_id=packets[0]['id'],
+            sender_uav_id=0, observation_time_seconds=time), packet_engine=engine, env=env)
+        collector.observe_slot_result(env=env, packet_engine=engine, slot_result={}, end_time=time+.25)
+    # One initial connectivity pass and one initial block membership pass.
+    assert queue.visits <= 2 * len(packets)

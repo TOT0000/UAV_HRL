@@ -1036,6 +1036,20 @@ deadline-clipped exposure behind a blocked HOL packet.  These are
 observational associations, not causal labels; the switch is off by default
 and neither changes actions nor samples randomness.
 
+Diagnostic schema v2 clips route-loss, recovery and before-first-service flags
+to the earlier of the packet deadline and its first violation. A recovery must
+follow a loss in the same UAV queue segment; an initially disconnected packet
+that gains a route is not itself a recovered mid-queue loss. A downstream
+violation counts only if the packet joined the blocked queue before its first
+violation, with positive exposure before its deadline. Deadline-time packet and
+HOL partial-transmission fields include service up to that instant. Connectivity
+is initialized at queue entry and refreshed only for nodes whose reachability
+changes; blocked-queue arrivals update membership without rescanning the backlog.
+The summary also separates physical disconnection, mode-excluded physical paths,
+and existing mode-compatible paths at the first violation. The recorded next-hop
+list is the sender's held slot-selection mask, which can belong to an earlier
+HOL after a mid-slot turnover, and is not a fresh per-packet route decision.
+
 The environment-size sweep evaluates the same frozen policy and task/routing
 contracts on square maps of 750, 1000, 1250, 1500, 1750, and 2000 metres. It
 uses one fixed RoI count (8 by default) and never forms a map-size/RoI Cartesian

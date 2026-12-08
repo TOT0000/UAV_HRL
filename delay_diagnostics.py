@@ -21,7 +21,7 @@ import numpy as np
 from routing_modes import DEFAULT_ROUTING_MODE, RANGE_PROGRESS_ROUTING_MODE
 
 
-DELAY_DIAGNOSTIC_SCHEMA_VERSION = "delay-hol-connectivity-diagnostics-v1"
+DELAY_DIAGNOSTIC_SCHEMA_VERSION = "delay-hol-connectivity-diagnostics-v2"
 _EPS = 1e-12
 
 
@@ -84,6 +84,8 @@ class DelayDiagnosticEpisodeCollector:
         self._last_slot = None
         self._slot_holds = {}
         self._physical_edges = set()
+        self._connectivity_states = {}
+        self._queue_index_cache = {}
         self._last_time = 0.0
 
     def observe_packet_created(self, pkt):
@@ -119,6 +121,15 @@ class DelayDiagnosticEpisodeCollector:
             "route_recovered_before_deadline": False,
             "distance_broken_links": [],
         }
+        if self._last_slot is not None:
+            self._set_segment_connectivity(
+                pkt, int(uav_id), float(time_seconds),
+                int(uav_id) in self._last_slot["physical_reachable"],
+                int(uav_id) in self._last_slot["mode_reachable"], (),
+            )
+        active = self._active_block.get(int(uav_id))
+        if active is not None and packet_id != int(active["hol_packet_id"]):
+            self._add_block_member(active, pkt, float(time_seconds))
 
     def observe_slot_selection(
         self,
@@ -220,13 +231,6 @@ class DelayDiagnosticEpisodeCollector:
             )
         if pkt is None:
             return
-        self._refresh_connectivity(
-            packet_engine,
-            now,
-            self._last_slot["physical_reachable"],
-            self._last_slot["mode_reachable"],
-            {},
-        )
         conditions = self._blocking_conditions(env, pkt, sender)
         locked_receiver = pkt.get("hop_receiver")
         locked_distance = None
@@ -299,6 +303,19 @@ class DelayDiagnosticEpisodeCollector:
             for link, pkt in packets_by_link.items()
             if pkt is not None
         }
+        def service_snapshot(packet_id, deadline):
+            entry = by_packet.get(int(packet_id))
+            if entry is None:
+                return None
+            link, packet = entry
+            elapsed = max(min(deadline, float(end_time)) - float(start_time), 0.0)
+            sent = max(float(rates_bps.get(link, 0.0)) * elapsed, 0.0)
+            uav_hop = not isinstance(link[0], str)
+            return {
+                "remaining_bits": max(float(packet.get("rem_bits", 0.0)) - sent, 0.0),
+                "hop_bits_sent": float(packet.get("hop_bits_sent", 0.0)) + (sent if uav_hop else 0.0),
+                "receiver_lock": int(link[-1]) if uav_hop and sent > _EPS else packet.get("hop_receiver"),
+            }
         for deadline, packet_id in due:
             pkt = self._known_packets.get(packet_id)
             if pkt is None or pkt.get("done", False) or packet_id in self._violations:
@@ -314,18 +331,14 @@ class DelayDiagnosticEpisodeCollector:
                 if completion <= deadline + tolerance:
                     self._deferred_deadlines.append((deadline, packet_id))
                     continue
-                elapsed = max(min(deadline, float(end_time)) - float(start_time), 0.0)
-                sent = max(float(rates_bps.get(link, 0.0)) * elapsed, 0.0)
-                snapshot_override = {
-                    "remaining_bits": max(float(pkt.get("rem_bits", 0.0)) - sent, 0.0),
-                    "hop_bits_sent": (
-                        float(pkt.get("hop_bits_sent", 0.0)) + sent
-                        if not isinstance(link[0], str)
-                        else float(pkt.get("hop_bits_sent", 0.0))
-                    ),
-                }
+                snapshot_override = service_snapshot(packet_id, deadline)
             else:
                 snapshot_override = None
+            queue_id = pkt.get("_queued_uav")
+            queue = packet_engine.uav_queues.get(queue_id, ())
+            hol_override = (
+                service_snapshot(queue[0]["id"], deadline) if queue else None
+            )
             self._capture_violation(
                 packet_engine,
                 env,
@@ -333,6 +346,7 @@ class DelayDiagnosticEpisodeCollector:
                 deadline,
                 "deadline_crossing",
                 snapshot_override=snapshot_override,
+                hol_snapshot_override=hol_override,
             )
 
     def observe_event_boundary(self, *, packet_engine, env, current_time):
@@ -423,12 +437,20 @@ class DelayDiagnosticEpisodeCollector:
                 "delay diagnostics missed authoritative violated packets: "
                 f"{missing[:10]}"
             )
+        events_by_hol = {}
+        exposures_by_event = {}
+        for event in self._blocking_events:
+            events_by_hol.setdefault(int(event["hol_packet_id"]), []).append(event)
+        for packet_id, intervals in self._exposure_intervals.items():
+            for interval in intervals:
+                exposures_by_event.setdefault(interval["event_id"], []).append((packet_id, interval))
         contexts = []
         for packet_id in sorted(official_violations):
             context = dict(self._violations[packet_id])
             intervals = self._exposure_intervals.get(packet_id, [])
             deadline = float(context["deadline_abs_seconds"])
             violation_time = float(context["first_violation_time_seconds"])
+            cutoff = min(deadline, violation_time)
             pre = []
             post = []
             blocking_ids = []
@@ -440,14 +462,17 @@ class DelayDiagnosticEpisodeCollector:
                 blocking_ids.append(item["event_id"])
                 if (
                     item["locked_receiver_out_of_range"]
-                    and start < min(finish, deadline, violation_time) + _EPS
+                    and start < min(finish, cutoff)
                 ):
                     behind_locked = True
-            segments = self._segment_history.get(packet_id, [])
+            segments = [
+                segment for segment in self._segment_history.get(packet_id, [])
+                if float(segment["entry_time_seconds"]) <= cutoff + _EPS
+            ]
             lost_route = any(
                 bool(segment["lost_route_while_queued"])
                 and any(
-                    transition["time_seconds"] <= violation_time + _EPS
+                    transition["time_seconds"] <= cutoff + _EPS
                     and transition["from_mode_gs_reachable"] is True
                     and transition["to_mode_gs_reachable"] is False
                     for transition in segment["connectivity_transitions"]
@@ -459,9 +484,9 @@ class DelayDiagnosticEpisodeCollector:
                 and bool(event["locked_receiver_out_of_range"])
                 and float(event["start_time_seconds"])
                 < min(
-                    float(event["end_time_seconds"]), deadline, violation_time
-                ) + _EPS
-                for event in self._blocking_events
+                    float(event["end_time_seconds"]), cutoff
+                )
+                for event in events_by_hol.get(packet_id, ())
             )
             transitions = [
                 {
@@ -471,11 +496,23 @@ class DelayDiagnosticEpisodeCollector:
                 }
                 for segment in segments
                 for transition in segment["connectivity_transitions"]
+                if transition["time_seconds"] <= cutoff + _EPS
             ]
-            recovered = any(
-                bool(segment["route_recovered_before_deadline"])
-                for segment in segments
-            )
+            recovered = False
+            route_loss_censored = False
+            recovery_times = []
+            for segment in segments:
+                pending_loss = False
+                for transition in segment["connectivity_transitions"]:
+                    if transition["time_seconds"] > cutoff + _EPS:
+                        continue
+                    if transition["from_mode_gs_reachable"] and not transition["to_mode_gs_reachable"]:
+                        pending_loss = True
+                    elif not transition["from_mode_gs_reachable"] and transition["to_mode_gs_reachable"] and pending_loss:
+                        recovered = True
+                        recovery_times.append(float(transition["time_seconds"]))
+                        pending_loss = False
+                route_loss_censored |= pending_loss
             initial_physical = (
                 segments[0]["initial_physical_gs_reachable"] if segments else None
             )
@@ -487,12 +524,6 @@ class DelayDiagnosticEpisodeCollector:
                 for item in transitions
                 if item["from_mode_gs_reachable"] is True
                 and item["to_mode_gs_reachable"] is False
-            ]
-            recovery_times = [
-                float(item["time_seconds"])
-                for item in transitions
-                if item["from_mode_gs_reachable"] is False
-                and item["to_mode_gs_reachable"] is True
             ]
             context.update(
                 pre_deadline_blocked_exposure_seconds=_merge_duration(pre),
@@ -510,10 +541,12 @@ class DelayDiagnosticEpisodeCollector:
                 ),
                 connectivity_transition_count=len(transitions),
                 route_recovered_before_deadline=bool(recovered),
-                route_loss_right_censored=bool(lost_route and not recovered),
+                route_loss_right_censored=bool(route_loss_censored),
                 lost_route_before_first_service=any(
-                    bool(segment["lost_route_before_first_service"])
-                    for segment in segments
+                    bool(transition.get("before_first_service", False))
+                    and transition["from_mode_gs_reachable"] is True
+                    and transition["to_mode_gs_reachable"] is False
+                    for transition in transitions
                 ),
                 first_route_loss_time_seconds=(
                     min(lost_times) if lost_times else None
@@ -525,8 +558,8 @@ class DelayDiagnosticEpisodeCollector:
                     sorted(
                         {
                             link
-                            for segment in segments
-                            for link in segment["distance_broken_links"]
+                            for transition in transitions
+                            for link in transition.get("distance_broken_links", ())
                         }
                     )
                 ),
@@ -535,32 +568,30 @@ class DelayDiagnosticEpisodeCollector:
                 ),
             )
             contexts.append(context)
+        context_by_id = {int(row["packet_id"]): row for row in contexts}
         for event in self._blocking_events:
             event_start = float(event["start_time_seconds"])
             event_end = float(event["end_time_seconds"])
             affected = []
-            for context in contexts:
-                pid = int(context["packet_id"])
-                if not any(
-                    item["event_id"] == event["event_id"]
-                    for item in self._exposure_intervals.get(pid, [])
-                ):
+            for pid, interval in exposures_by_event.get(event["event_id"], ()):
+                context = context_by_id.get(pid)
+                if context is None:
                     continue
                 when = float(context["first_violation_time_seconds"])
-                if event_start <= when + _EPS and event_end >= when - _EPS:
+                join = float(interval["start"])
+                # A packet already overdue when it joined this queue was not
+                # made overdue while behind this HOL, even if the event spans
+                # the same timestamp at another node.
+                if join < min(when, float(context["deadline_abs_seconds"]), float(interval["end"])) and when <= float(interval["end"]) + _EPS:
                     affected.append(context)
             event["downstream_violated_packet_count"] = len(affected)
-            event["downstream_violated_fov_count"] = sum(
-                row["task_type"] == "FOV" for row in affected
-            )
-            event["downstream_violated_com_count"] = sum(
-                row["task_type"] == "COM" for row in affected
-            )
-            event["hol_violated_during_event"] = any(
-                int(row["packet_id"]) == int(event["hol_packet_id"])
-                and event_start <= float(row["first_violation_time_seconds"]) + _EPS
-                and event_end >= float(row["first_violation_time_seconds"]) - _EPS
-                for row in contexts
+            event["downstream_violated_fov_count"] = sum(row["task_type"] == "FOV" for row in affected)
+            event["downstream_violated_com_count"] = sum(row["task_type"] == "COM" for row in affected)
+            head_context = context_by_id.get(int(event["hol_packet_id"]))
+            event["hol_violated_during_event"] = bool(
+                head_context is not None
+                and event_start <= float(head_context["first_violation_time_seconds"]) + _EPS
+                and event_end >= float(head_context["first_violation_time_seconds"]) - _EPS
             )
         official = {
             task: {
@@ -611,47 +642,58 @@ class DelayDiagnosticEpisodeCollector:
     def _refresh_connectivity(
         self, packet_engine, now, physical_reachable, mode_reachable, broken_edges
     ):
+        # Topology is constant within a slot. Enqueue observers initialize new
+        # packet segments; only nodes whose connectivity changed need a queue pass.
         for uav_id, queue in packet_engine.uav_queues.items():
+            state = (int(uav_id) in physical_reachable, int(uav_id) in mode_reachable)
+            if self._connectivity_states.get(int(uav_id)) == state:
+                continue
+            self._connectivity_states[int(uav_id)] = state
             for pkt in queue:
                 if pkt is None or pkt.get("done", False):
                     continue
                 packet_id = int(pkt["id"])
                 if packet_id not in self._current_segments:
-                    self.observe_uav_enqueue(
-                        pkt, uav_id, pkt.get("queue_enter_time", now)
-                    )
-                segment = self._current_segments[packet_id]
-                physical = int(uav_id) in physical_reachable
-                mode = int(uav_id) in mode_reachable
-                if segment["initial_physical_gs_reachable"] is None:
-                    segment["initial_physical_gs_reachable"] = physical
-                    segment["initial_mode_gs_reachable"] = mode
-                old_physical = segment["current_physical_gs_reachable"]
-                old_mode = segment["current_mode_gs_reachable"]
-                if old_physical is not None and (old_physical != physical or old_mode != mode):
-                    segment["connectivity_transitions"].append(
-                        {
-                            "time_seconds": float(now),
-                            "from_physical_gs_reachable": bool(old_physical),
-                            "to_physical_gs_reachable": bool(physical),
-                            "from_mode_gs_reachable": bool(old_mode),
-                            "to_mode_gs_reachable": bool(mode),
-                        }
-                    )
-                    if old_mode and not mode:
-                        segment["lost_route_while_queued"] = True
-                        if float(pkt.get("hop_bits_sent", 0.0)) <= _EPS:
-                            segment["lost_route_before_first_service"] = True
-                        segment["distance_broken_links"].extend(
-                            f"{a}->{b}"
-                            for a, b in sorted(
-                                broken_edges.get(int(uav_id), ())
-                            )
-                        )
-                    if not old_mode and mode and float(now) <= float(pkt["deadline_abs"]) + _EPS:
-                        segment["route_recovered_before_deadline"] = True
-                segment["current_physical_gs_reachable"] = physical
-                segment["current_mode_gs_reachable"] = mode
+                    self.observe_uav_enqueue(pkt, uav_id, pkt.get("queue_enter_time", now))
+                self._set_segment_connectivity(
+                    pkt, int(uav_id), float(now), *state,
+                    broken_edges.get(int(uav_id), ()),
+                )
+
+    def _set_segment_connectivity(self, pkt, uav_id, now, physical, mode, broken_edges):
+        segment = self._current_segments[int(pkt["id"])]
+        old_physical = segment["current_physical_gs_reachable"]
+        old_mode = segment["current_mode_gs_reachable"]
+        # At a movement/slot boundary an arrival may have been observed before
+        # the new slot graph. Replace that provisional entry state at equal time.
+        at_entry = abs(float(segment["entry_time_seconds"]) - now) <= _EPS
+        if segment["initial_physical_gs_reachable"] is None or at_entry:
+            segment["initial_physical_gs_reachable"] = physical
+            segment["initial_mode_gs_reachable"] = mode
+        elif old_physical is not None and (old_physical != physical or old_mode != mode):
+            before_service = float(pkt.get("hop_bits_sent", 0.0)) <= _EPS
+            segment["connectivity_transitions"].append({
+                "time_seconds": now,
+                "from_physical_gs_reachable": bool(old_physical),
+                "to_physical_gs_reachable": bool(physical),
+                "from_mode_gs_reachable": bool(old_mode),
+                "to_mode_gs_reachable": bool(mode),
+                "before_first_service": bool(before_service),
+                "distance_broken_links": (
+                    [f"{a}->{b}" for a, b in sorted(broken_edges)]
+                    if old_mode and not mode else []
+                ),
+            })
+            if old_mode and not mode:
+                segment["lost_route_while_queued"] = True
+                segment["lost_route_before_first_service"] |= before_service
+                segment["distance_broken_links"].extend(
+                    f"{a}->{b}" for a, b in sorted(broken_edges)
+                )
+            if not old_mode and mode and now <= float(pkt["deadline_abs"]) + _EPS:
+                segment["route_recovered_before_deadline"] = True
+        segment["current_physical_gs_reachable"] = physical
+        segment["current_mode_gs_reachable"] = mode
 
     def _close_segment(self, packet_id, time_seconds):
         segment = self._current_segments.pop(int(packet_id), None)
@@ -765,27 +807,29 @@ class DelayDiagnosticEpisodeCollector:
         ]
         active["locked_receiver_in_range"] = hold["locked_receiver_in_range"]
 
+    def _add_block_member(self, event, pkt, now):
+        event["behind_members"].setdefault(int(pkt["id"]), {
+            "join_time_seconds": max(
+                float(event["start_time_seconds"]),
+                float(pkt.get("queue_enter_time", now)),
+            ),
+            "task_type": str(pkt.get("task_type", "COM")),
+            "deadline_abs_seconds": float(pkt.get("deadline_abs", now)),
+        })
+
     def _update_block_members(self, event, packet_engine, now):
-        queue = list(packet_engine.uav_queues[int(event["uav_id"])])
-        index = next(
-            (i for i, pkt in enumerate(queue) if int(pkt["id"]) == int(event["hol_packet_id"])),
-            None,
-        )
-        if index is None:
+        # Initial members are captured once. Later FIFO arrivals are observed
+        # by observe_uav_enqueue, avoiding repeated scans of a blocked backlog.
+        if event.get("_members_initialized", False):
             return
-        for pkt in queue[index + 1 :]:
-            packet_id = int(pkt["id"])
-            event["behind_members"].setdefault(
-                packet_id,
-                {
-                    "join_time_seconds": max(
-                        float(event["start_time_seconds"]),
-                        float(pkt.get("queue_enter_time", now)),
-                    ),
-                    "task_type": str(pkt.get("task_type", "COM")),
-                    "deadline_abs_seconds": float(pkt.get("deadline_abs", now)),
-                },
-            )
+        queue = packet_engine.uav_queues[int(event["uav_id"])]
+        behind_head = False
+        for pkt in queue:
+            if int(pkt["id"]) == int(event["hol_packet_id"]):
+                behind_head = True
+            elif behind_head:
+                self._add_block_member(event, pkt, now)
+        event["_members_initialized"] = True
 
     def _close_block(self, sender, end, packet_engine, right_censored=False):
         event = self._active_block.pop(int(sender), None)
@@ -798,6 +842,7 @@ class DelayDiagnosticEpisodeCollector:
         )
         event["right_censored"] = bool(right_censored)
         members = event.pop("behind_members")
+        event.pop("_members_initialized", None)
         event.pop("condition_signature", None)
         event["behind_packet_count"] = len(members)
         event["behind_at_start_count"] = sum(
@@ -851,8 +896,20 @@ class DelayDiagnosticEpisodeCollector:
             )
         self._blocking_events.append(event)
 
+    def _queue_context(self, stage, node_id, queue, pkt):
+        if not queue:
+            return None, None
+        signature = (len(queue), int(queue[0]["id"]), int(queue[-1]["id"]))
+        key = (stage, node_id)
+        cached = self._queue_index_cache.get(key)
+        if cached is None or cached[0] != signature:
+            cached = (signature, {int(row["id"]): i for i, row in enumerate(queue)})
+            self._queue_index_cache[key] = cached
+        return cached[1].get(int(pkt["id"])), queue[0]
+
     def _capture_violation(
-        self, packet_engine, env, pkt, when, source, snapshot_override=None
+        self, packet_engine, env, pkt, when, source, snapshot_override=None,
+        hol_snapshot_override=None,
     ):
         packet_id = int(pkt["id"])
         if packet_id in self._violations:
@@ -865,19 +922,17 @@ class DelayDiagnosticEpisodeCollector:
         if pkt.get("_queued_sr") is not None:
             stage = "SR"
             node_id = int(pkt["_queued_sr"])
-            queue = list(packet_engine.sr_queues[node_id])
-            index = next((i for i, row in enumerate(queue) if row is pkt), None)
+            queue = packet_engine.sr_queues[node_id]
+            index, hol = self._queue_context(stage, node_id, queue, pkt)
             front_count = index
             is_hol = index == 0
-            hol = queue[0] if queue else None
         elif pkt.get("_queued_uav") is not None:
             stage = "UAV"
             node_id = int(pkt["_queued_uav"])
-            queue = list(packet_engine.uav_queues[node_id])
-            index = next((i for i, row in enumerate(queue) if row is pkt), None)
+            queue = packet_engine.uav_queues[node_id]
+            index, hol = self._queue_context(stage, node_id, queue, pkt)
             front_count = index
             is_hol = index == 0
-            hol = queue[0] if queue else None
         elif bool(pkt.get("routing_eligible", False)):
             stage = "UAV_detached"
             node_id = int(pkt.get("current", -1))
@@ -888,6 +943,9 @@ class DelayDiagnosticEpisodeCollector:
             else []
         )
         snapshot_override = dict(snapshot_override or {})
+        hol_override = dict(
+            snapshot_override if hol is pkt else (hol_snapshot_override or {})
+        )
         packet_remaining_bits = float(
             snapshot_override.get("remaining_bits", pkt.get("rem_bits", 0.0))
         )
@@ -915,19 +973,19 @@ class DelayDiagnosticEpisodeCollector:
             "packet_hop_bits_sent": packet_hop_bits_sent,
             "packet_partial_hop_started": bool(packet_hop_bits_sent > _EPS),
             "packet_receiver_lock": (
-                None if pkt.get("hop_receiver") is None else int(pkt["hop_receiver"])
+                snapshot_override.get("receiver_lock", pkt.get("hop_receiver"))
             ),
             "hol_partial_hop_started": (
-                None if hol is None else bool(float(hol.get("hop_bits_sent", 0.0)) > _EPS)
+                None if hol is None else bool(float(hol_override.get("hop_bits_sent", hol.get("hop_bits_sent", 0.0))) > _EPS)
             ),
             "hol_remaining_bits": (
-                None if hol is None else float(hol.get("rem_bits", 0.0))
+                None if hol is None else float(hol_override.get("remaining_bits", hol.get("rem_bits", 0.0)))
             ),
             "hol_hop_bits_sent": (
-                None if hol is None else float(hol.get("hop_bits_sent", 0.0))
+                None if hol is None else float(hol_override.get("hop_bits_sent", hol.get("hop_bits_sent", 0.0)))
             ),
             "hol_receiver_lock": (
-                None if hol is None or hol.get("hop_receiver") is None else int(hol["hop_receiver"])
+                None if hol is None else hol_override.get("receiver_lock", hol.get("hop_receiver"))
             ),
             "physical_gs_reachable_at_violation": (
                 None
@@ -940,7 +998,13 @@ class DelayDiagnosticEpisodeCollector:
             "actual_legal_next_hops_at_violation": ";".join(
                 map(str, actual_candidates)
             ),
-            "data_insufficient": bool(stage == "unknown"),
+            "data_insufficient": bool(
+                stage in {"unknown", "UAV_detached"}
+                or (stage == "UAV" and (
+                    segment is None
+                    or segment["current_physical_gs_reachable"] is None
+                ))
+            ),
         }
 
 
@@ -1048,6 +1112,7 @@ class DelayDiagnosticRunWriter:
             "uav_violated": 0,
             "stages": Counter(),
             "categories": Counter(),
+            "uav_categories": Counter(),
             "overlaps": Counter(),
         }
 
@@ -1069,6 +1134,33 @@ class DelayDiagnosticRunWriter:
         )
         group["stages"].update(row["first_violation_stage"] for row in selected)
         for row in selected:
+            extra = {
+                "no_physical_gs_path_at_first_violation": (
+                    row["first_violation_stage"] == "UAV"
+                    and row["physical_gs_reachable_at_violation"] is False
+                ),
+                "physical_path_but_mode_excluded_at_first_violation": (
+                    row["first_violation_stage"] == "UAV"
+                    and row["physical_gs_reachable_at_violation"] is True
+                    and row["mode_gs_reachable_at_violation"] is False
+                ),
+                "mode_gs_path_exists_at_first_violation": (
+                    row["first_violation_stage"] == "UAV"
+                    and row["mode_gs_reachable_at_violation"] is True
+                ),
+            }
+            for name, value in extra.items():
+                group["categories"][name] += int(value)
+                group["uav_categories"][name] += int(value)
+            for name, field in (
+                ("direct_locked_receiver_out_of_range", "direct_locked_receiver_out_of_range_before_violation"),
+                ("behind_locked_receiver_out_of_range_hol", "behind_locked_receiver_out_of_range_hol_at_violation"),
+                ("lost_mode_route_while_queued", "lost_mode_route_while_queued_before_violation"),
+                ("deduplicated_union", "category_union"),
+                ("data_insufficient", "data_insufficient"),
+            ):
+                if row["first_violation_stage"] == "UAV":
+                    group["uav_categories"][name] += int(bool(row[field]))
             group["categories"]["direct_locked_receiver_out_of_range"] += int(
                 bool(row["direct_locked_receiver_out_of_range_before_violation"])
             )
@@ -1115,9 +1207,9 @@ class DelayDiagnosticRunWriter:
                         "ratio": _ratio(value, violated),
                     },
                     "of_first_violation_at_uav": {
-                        "numerator": int(value),
+                        "numerator": int(group["uav_categories"].get(key, 0)),
                         "denominator": int(uav_violated),
-                        "ratio": _ratio(value, uav_violated),
+                        "ratio": _ratio(group["uav_categories"].get(key, 0), uav_violated),
                     },
                 }
                 for key, value in {
@@ -1128,6 +1220,9 @@ class DelayDiagnosticRunWriter:
                         "lost_mode_route_while_queued",
                         "deduplicated_union",
                         "data_insufficient",
+                        "no_physical_gs_path_at_first_violation",
+                        "physical_path_but_mode_excluded_at_first_violation",
+                        "mode_gs_path_exists_at_first_violation",
                     )
                 }.items()
             },
@@ -1153,7 +1248,14 @@ class DelayDiagnosticRunWriter:
                     "gs_reachable requires strict GS-distance progress, range_progress does not"
                 ),
                 "packet_usable_next_hop": (
-                    "the actual per-sender selection mask after receiver lock and mutual guard"
+                    "the sender's held slot-boundary selection mask after receiver lock "
+                    "and mutual guard; may refer to a previous HOL after mid-slot turnover; "
+                    "current HOL/packet receiver locks are recorded separately"
+                ),
+                "connectivity_transition_scope": (
+                    "packet context transitions and loss/recovery fields are clipped to "
+                    "the earlier of the own deadline and first violation; recovery requires "
+                    "a preceding observed loss in the same UAV queue segment"
                 ),
                 "deadline_boundary": (
                     "store-and-forward completion to GS at the same timestamp is processed "
