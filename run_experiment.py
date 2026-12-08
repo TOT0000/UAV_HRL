@@ -14,6 +14,10 @@ import subprocess
 import uuid
 
 import numpy as np
+from routing_modes import (
+    DEFAULT_ROUTING_MODE, ROUTING_MODES, normalize_routing_mode,
+    resolve_routing_guard, restore_resume_routing_mode, saved_routing_mode,
+)
 
 from centralized_movement import JOINT_ACTION_DIM, MOVEMENT_STATE_DIM
 from com_capacity_calibration import load_com_capacity_reference
@@ -981,9 +985,10 @@ def _add_training_options(parser):
         help="stream one reconstructable movement-reward row per one-second step",
     )
     parser.add_argument(
-        "--mutual-next-hop-guard", choices=("on", "off"), default="on",
-        help="shared sequential two-node mutual-next-hop guard (default: on)",
+        "--mutual-next-hop-guard", choices=("on", "off"), default=None,
+        help="two-node mutual-hop guard (default: on; range_progress: off)",
     )
+    parser.add_argument("--routing-mode", choices=ROUTING_MODES, default=DEFAULT_ROUTING_MODE)
     parser.add_argument(
         "--task-reassignment-trigger-mode",
         choices=TASK_REASSIGNMENT_TRIGGER_MODES,
@@ -1112,6 +1117,8 @@ def build_parser():
         type=int,
         help="explicitly extend the planned training horizon before exact resume",
     )
+    resume.add_argument("--routing-mode", choices=ROUTING_MODES, default=None,
+                        help="exact-resume assertion; omission restores the saved mode")
     resume.add_argument(
         "--task-reassignment-trigger-mode",
         choices=TASK_REASSIGNMENT_TRIGGER_MODES,
@@ -1153,8 +1160,10 @@ def build_parser():
     evaluate.add_argument("--manifest-seed", type=int)
     evaluate.add_argument("--split", choices=("validation", "test"), default="test")
     evaluate.add_argument(
-        "--mutual-next-hop-guard", choices=("on", "off"), default="on"
+        "--mutual-next-hop-guard", choices=("on", "off"), default=None
     )
+    evaluate.add_argument("--routing-mode", choices=ROUTING_MODES, default=None,
+                          help="omission restores the source run's routing mode")
     evaluate.add_argument(
         "--task-reassignment-trigger-mode",
         choices=TASK_REASSIGNMENT_TRIGGER_MODES,
@@ -1478,7 +1487,7 @@ def _resolve_evaluation_task_reassignment_settings(
 
 
 def _base_resolved(run_dir, method, manifest, config, values, args, git_sha):
-    comparison = comparison_method_configuration(method)
+    comparison = comparison_method_configuration(method, config)
     manifest_segments = initial_training_manifest_segments(
         run_dir, run_dir / "scenario_manifest.json", manifest
     )
@@ -1576,6 +1585,10 @@ def _base_resolved(run_dir, method, manifest, config, values, args, git_sha):
 def run(args):
     """Create and train one new isolated run."""
 
+    args.routing_mode = normalize_routing_mode(getattr(args, "routing_mode", None))
+    args.mutual_next_hop_guard = (
+        "on" if resolve_routing_guard(args.routing_mode, args.mutual_next_hop_guard) else "off"
+    )
     values = _resolved_values(args)
     method = args.method
     if args.routing_training_diagnostics and method.routing != "safe_ddqn":
@@ -1679,6 +1692,7 @@ def run(args):
         routing_training_diagnostics=bool(
             args.routing_training_diagnostics
         ),
+        routing_mode=args.routing_mode,
         task_reassignment_trigger_mode=(
             args.task_reassignment_trigger_mode
         ),
@@ -1870,6 +1884,7 @@ def _episode_directories(root):
 
 def run_resume(args):
     run_dir, resolved, method, manifest = _load_run_context(args.run_directory)
+    restore_resume_routing_mode(resolved, getattr(args, "routing_mode", None))
     saved_guard = resolved.get("mutual_next_hop_guard")
     if isinstance(saved_guard, bool):
         saved_guard_enabled = saved_guard
@@ -2371,6 +2386,12 @@ def _write_evaluation_plots(output_dir, rows):
 
 def run_evaluate(args):
     run_dir, resolved, method, training_manifest = _load_run_context(args.run_directory)
+    evaluation_routing_mode = normalize_routing_mode(
+        args.routing_mode if args.routing_mode is not None else saved_routing_mode(resolved)
+    )
+    args.mutual_next_hop_guard = (
+        "on" if resolve_routing_guard(evaluation_routing_mode, args.mutual_next_hop_guard) else "off"
+    )
     (
         evaluation_reassignment_mode,
         evaluation_reassignment_interval_seconds,
@@ -2494,6 +2515,7 @@ def run_evaluate(args):
     manifest.save(output_dir / "scenario_manifest.json")
     config = TrainingConfig(
         total_episodes=evaluation_episodes,
+        routing_mode=evaluation_routing_mode,
         mode="custom",
         episode_seconds=episode_seconds,
         routing_slot_seconds=FORMAL_EXPERIMENT_DEFAULTS["routing_slot_seconds"],

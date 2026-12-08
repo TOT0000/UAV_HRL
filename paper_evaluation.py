@@ -10,6 +10,10 @@ import json
 import math
 from pathlib import Path
 import subprocess
+from routing_modes import (
+    DEFAULT_ROUTING_MODE, RANGE_PROGRESS_ROUTING_MODE, normalize_routing_mode,
+    saved_routing_mode,
+)
 
 from Channel_model import (
     S2U_TX_POWER_DBM,
@@ -816,9 +820,11 @@ def _evaluation_config(
     seed,
     task_reassignment_trigger_mode=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
     task_reassignment_interval_seconds=None,
+    routing_mode=DEFAULT_ROUTING_MODE,
 ):
     return TrainingConfig(
         total_episodes=int(episodes),
+        routing_mode=routing_mode,
         mode="custom",
         episode_seconds=int(episode_seconds),
         routing_slot_seconds=FORMAL_EXPERIMENT_DEFAULTS["routing_slot_seconds"],
@@ -917,6 +923,7 @@ def _evaluation_config_fingerprint(
     evaluation_routing_strategy=None,
     task_reassignment_trigger_mode=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
     task_reassignment_interval_seconds=None,
+    routing_mode=DEFAULT_ROUTING_MODE,
 ):
     deployment = _manifest_deployment_provenance(manifest)
     payload = {
@@ -929,6 +936,8 @@ def _evaluation_config_fingerprint(
         "evaluation_episode_horizon_s": point.get("evaluation_episode_horizon_s"),
         "overrides": point.get("overrides", {}),
     }
+    if normalize_routing_mode(routing_mode) != DEFAULT_ROUTING_MODE:
+        payload["routing_mode"] = normalize_routing_mode(routing_mode)
     normalized_reassignment_mode = normalize_task_reassignment_trigger_mode(
         task_reassignment_trigger_mode
     )
@@ -1164,6 +1173,10 @@ def run_paper_evaluation(
             requested_reassignment_interval_seconds
         ),
     )
+    routing_mode = saved_routing_mode(context.get("resolved") or {})
+    if routing_mode == RANGE_PROGRESS_ROUTING_MODE:
+        mutual_next_hop_guard = False
+        evaluation_routing_strategy = evaluation_routing_strategy_info(False)
     training_run_status_metadata = {
         field: context.get(field)
         for field in TRAINING_CHECKPOINT_EVALUATION_FIELDS
@@ -1403,6 +1416,7 @@ def run_paper_evaluation(
             context["training_seed"],
             manifest,
             evaluation_routing_strategy=evaluation_routing_strategy,
+            routing_mode=routing_mode,
             task_reassignment_trigger_mode=task_reassignment_trigger_mode,
             task_reassignment_interval_seconds=(
                 task_reassignment_interval_seconds
@@ -1438,6 +1452,7 @@ def run_paper_evaluation(
                     context["training_seed"],
                     task_reassignment_trigger_mode,
                     task_reassignment_interval_seconds,
+                    routing_mode=routing_mode,
                 ),
                 scenario_manifest=manifest,
                 method_spec=method,
@@ -1953,9 +1968,10 @@ def run_paper_evaluation(
         )
     _write_json(output_dir / "aggregated_plot_data.json", all_aggregates)
     _write_csv(output_dir / "aggregated_plot_data.csv", all_aggregates)
-    method_contracts = comparison_method_configuration(method)
+    method_contracts = comparison_method_configuration(method, {"routing_mode": routing_mode})
     metadata = {
         "aggregate_schema_version": PAPER_AGGREGATE_SCHEMA_VERSION,
+        "routing_mode": routing_mode,
         **(
             {
                 "suite_aggregate_contract_version": (

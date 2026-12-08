@@ -14,6 +14,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
+from routing_modes import (
+    DEFAULT_ROUTING_MODE, RANGE_PROGRESS_ROUTING_MODE, normalize_routing_mode,
+    resolve_routing_guard, routing_mode_metadata,
+)
 
 from Channel_model import (
     S2U_TX_POWER_DBM,
@@ -404,8 +408,10 @@ class TrainingConfig:
     td3_delay_cost_scale_packets: float = TD3_DELAY_COST_SCALE_PACKETS
     td3_delay_cost_eta: float = TD3_DELAY_COST_ETA
     td3_delay_cost_initial_mu: float = TD3_DELAY_COST_INITIAL_MU
+    routing_mode: str = DEFAULT_ROUTING_MODE
 
     def __post_init__(self):
+        self.routing_mode = normalize_routing_mode(self.routing_mode)
         if self.mode not in {"smoke", "train", "custom"}:
             raise ValueError(f"unsupported training mode: {self.mode}")
         if self.packet_outcome_artifact_mode not in PACKET_OUTCOME_ARTIFACT_MODES:
@@ -1062,6 +1068,10 @@ def _run_routing_slot(
     mutual_next_hop_guard=False,
 ):
     del routing_masks
+    mutual_next_hop_guard = resolve_routing_guard(
+        getattr(packet_engine, "routing_mode", DEFAULT_ROUTING_MODE),
+        mutual_next_hop_guard,
+    )
     packet_cost_attribution = (
         routing_transition_ledger is not None
         and getattr(ddqn, "routing_agent_kind", None) == "safe_ddqn"
@@ -1104,7 +1114,7 @@ def _run_routing_slot(
         uid: env.get_routing_action_mask(uid).astype(bool)
         for uid in routing_decision_uav_ids
     }
-    effective_masks = packet_engine.get_gs_reachable_action_masks(
+    effective_masks = packet_engine.get_policy_action_masks(
         env, physical_masks
     )
 
@@ -1378,7 +1388,7 @@ def _run_routing_slot(
                 uid: env.get_routing_action_mask(uid).astype(bool)
                 for uid in routing_decision_uav_ids
             }
-            immediate_next_masks = packet_engine.get_gs_reachable_action_masks(
+            immediate_next_masks = packet_engine.get_policy_action_masks(
                 env, next_physical_masks
             )
             physical_next_states = {
@@ -2141,7 +2151,7 @@ def _experiment_identity(
     formal_evaluation=False,
     rng_contract_metadata=None,
 ):
-    comparison = comparison_method_configuration(method_spec)
+    comparison = comparison_method_configuration(method_spec, config)
     resolved_exploration = exploration_schedule_configuration(config, method_spec)
     return {
         "method_id": method_spec.method_id,
@@ -2697,6 +2707,7 @@ def _assert_episode_routing_reward_consistency(
     negative_progress_reward,
     completed_uav_hop_count,
     routing_slot_count,
+    routing_mode=DEFAULT_ROUTING_MODE,
 ):
     """Validate the two independent episode reward accumulation paths."""
 
@@ -2707,7 +2718,8 @@ def _assert_episode_routing_reward_consistency(
     negative_progress_reward = float(negative_progress_reward)
     completed_uav_hop_count = int(completed_uav_hop_count)
     routing_slot_count = int(routing_slot_count)
-    expected = delivery_reward
+    with_progress = normalize_routing_mode(routing_mode) == RANGE_PROGRESS_ROUTING_MODE
+    expected = delivery_reward + (progress_reward if with_progress else 0.0)
     gross_term_sum = (
         abs(delivery_reward)
         + abs(positive_progress_reward)
@@ -2722,7 +2734,7 @@ def _assert_episode_routing_reward_consistency(
             event_term_count + 1,
         ),
     )
-    if not math.isclose(progress_reward, 0.0, rel_tol=0.0, abs_tol=tolerance):
+    if not with_progress and not math.isclose(progress_reward, 0.0, rel_tol=0.0, abs_tol=tolerance):
         raise AssertionError(
             "delivery-only routing contract received non-zero progress reward: "
             f"episode={int(episode)}, progress_reward={progress_reward!r}"
@@ -2735,7 +2747,7 @@ def _assert_episode_routing_reward_consistency(
         abs_tol=tolerance,
     ):
         raise AssertionError(
-            "episode routing reward diverged from delivery-only contract: "
+            "episode routing reward diverged from configured contract: "
             f"episode={int(episode)}, "
             f"episode_routing_reward={episode_routing_reward!r}, "
             f"expected_delivery_reward={expected!r}, "
@@ -2803,6 +2815,8 @@ def train(
     )
 
     requested_guard = mutual_next_hop_guard
+    if config.routing_mode == RANGE_PROGRESS_ROUTING_MODE:
+        requested_guard = resolve_routing_guard(config.routing_mode, requested_guard)
     if config.resume_dir is not None:
         saved_routing_strategy = checkpoint_training_routing_strategy(
             config.resume_dir
@@ -3098,6 +3112,7 @@ def train(
             packet_outcome_mode != PACKET_OUTCOME_MODE_DISABLED
         ),
         packet_deadline_policy=PACKET_DEADLINE_POLICY_CONTINUE,
+        routing_mode=config.routing_mode,
     )
     llm_runtime = None
     if llm_design is not None:
@@ -5543,6 +5558,7 @@ def train(
             ),
             completed_uav_hop_count=packet_engine.completed_uav_hop_count,
             routing_slot_count=episode_routing_slot_count,
+            routing_mode=config.routing_mode,
         )
         routing_training_diagnostic_summary = None
         if episode_routing_training_diagnostics is not None:
@@ -5713,6 +5729,7 @@ def train(
             dual_task_service_diagnostics.extend(dual_episode_rows)
         episode_metrics.append(
             {
+                **routing_mode_metadata(config.routing_mode),
                 "method_id": method_spec.method_id,
                 **(
                     {

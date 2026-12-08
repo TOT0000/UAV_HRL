@@ -1,6 +1,9 @@
 import heapq
 import math
 import sys
+from routing_modes import (
+    DEFAULT_ROUTING_MODE, RANGE_PROGRESS_ROUTING_MODE, normalize_routing_mode,
+)
 from copy import deepcopy
 from collections import defaultdict, deque
 from dataclasses import replace
@@ -294,7 +297,9 @@ class PacketEngine:
         injection_cutoff_seconds=EPISODE_INJECTION_CUTOFF_SECONDS,
         enable_packet_diagnostic_artifacts=False,
         packet_deadline_policy=PACKET_DEADLINE_POLICY_DROP,
+        routing_mode=DEFAULT_ROUTING_MODE,
     ):
+        self.routing_mode = normalize_routing_mode(routing_mode)
         self.step_time = float(step_time)
         if not np.isclose(
             self.step_time, ROUTING_SLOT_SECONDS, rtol=0.0, atol=1e-12
@@ -1547,6 +1552,18 @@ class PacketEngine:
                 mask[locked_receiver] = True
         return mask
 
+    def get_policy_action_masks(self, env, physical_masks=None):
+        """Build the same mode-specific candidates for behavior and replay."""
+        if getattr(self, "routing_mode", DEFAULT_ROUTING_MODE) == RANGE_PROGRESS_ROUTING_MODE:
+            return {
+                sender: self.get_effective_action_mask(
+                    env, sender,
+                    None if physical_masks is None else physical_masks[sender],
+                )
+                for sender in range(self.num_UAV)
+            }
+        return self.get_gs_reachable_action_masks(env, physical_masks)
+
     def get_gs_reachable_action_masks(self, env, physical_masks=None):
         """Return per-sender masks after progress, lock, and reachability gates.
 
@@ -2771,8 +2788,10 @@ class PacketEngine:
         result["global_routing_reward"] = global_reward
         for sender in actions:
             sender = int(sender)
-            result["reward_by_sender"][sender] = global_reward
-        result["total_routing_reward"] = global_reward
+            result["reward_by_sender"][sender] = (
+                global_reward + result["progress_reward_by_sender"][sender]
+            )
+        result["total_routing_reward"] = global_reward + result["progress_routing_reward"]
         result["shared_reward_row_sum"] = global_reward * len(actions)
         result["routing_reward_row_sum"] = math.fsum(
             result["reward_by_sender"].values()
@@ -3364,9 +3383,12 @@ class PacketEngine:
         )
         useful_bits = packet_useful_bits_for_routing_progress(pkt)
         gs_progress = completed_hop_gs_progress(env, sender, receiver)
-        # Completed-hop progress remains observable for diagnostics, but the
-        # routing reward contract is delivery-only.
-        progress_reward = 0.0
+        # Credit a completed physical hop once, to its actual sender. The
+        # signed distance difference penalizes hops away from GS as well.
+        progress_reward = (
+            useful_bits * gs_progress / ROUTING_REWARD_BITS_PER_UNIT
+            if self.routing_mode == RANGE_PROGRESS_ROUTING_MODE else 0.0
+        )
         if not math.isfinite(progress_reward):
             raise ValueError("completed-hop routing progress reward is non-finite")
         tolerance = event_time_tolerance_seconds(
@@ -4510,8 +4532,10 @@ class PacketEngine:
         result["delivery_routing_reward"] = global_reward
         result["global_routing_reward"] = global_reward
         for sender in actions:
-            result["reward_by_sender"][sender] = global_reward
-        result["total_routing_reward"] = global_reward
+            result["reward_by_sender"][sender] = (
+                global_reward + result["progress_reward_by_sender"][sender]
+            )
+        result["total_routing_reward"] = global_reward + result["progress_routing_reward"]
         result["shared_reward_row_sum"] = global_reward * len(actions)
         result["routing_reward_row_sum"] = math.fsum(
             result["reward_by_sender"].values()

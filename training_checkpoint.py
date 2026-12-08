@@ -1,5 +1,6 @@
 import hashlib
 import json
+from routing_modes import normalize_routing_mode, routing_mode_metadata
 import math
 import os
 import random
@@ -209,6 +210,7 @@ ROUTING_REPLAY_FIELDS = (
 )
 
 FORMAL_CORE_CONFIG_FIELDS = (
+    "routing_mode",
     "mode",
     "total_episodes",
     "episode_seconds",
@@ -1314,6 +1316,7 @@ def _base_metadata(
         metadata["centralized_td3_gamma"] = float(td3.gamma)
     if experiment_metadata is not None:
         metadata["experiment"] = experiment
+    metadata.update(routing_mode_metadata(formal_config.get("routing_mode")))
     return metadata
 
 
@@ -1410,6 +1413,11 @@ def _checkpoint_directory_episode(checkpoint_dir, metadata):
 def _validate_formal_config(actual_config, expected_config, fields):
     if not isinstance(actual_config, dict):
         raise RuntimeError("checkpoint has no formal training configuration")
+    # Missing mode is the pre-option strict contract, never a wildcard.
+    actual_config = dict(actual_config)
+    expected_config = dict(expected_config)
+    actual_config["routing_mode"] = normalize_routing_mode(actual_config.get("routing_mode"))
+    expected_config["routing_mode"] = normalize_routing_mode(expected_config.get("routing_mode"))
     mismatches = {
         key: (actual_config.get(key), expected_config.get(key))
         for key in fields
@@ -1599,6 +1607,12 @@ def _checkpoint_uses_dinkelbach(metadata):
 
 
 def _validate_checkpoint_schema(metadata):
+    mode = normalize_routing_mode(metadata.get("routing_mode"))
+    formal_mode = normalize_routing_mode(
+        ((metadata.get("experiment") or {}).get("formal_config") or {}).get("routing_mode")
+    )
+    if mode != formal_mode:
+        raise RuntimeError("checkpoint routing_mode conflicts with formal training configuration")
     schema = metadata.get("checkpoint_schema_version")
     if schema != CHECKPOINT_SCHEMA_VERSION:
         if schema == PRE_S2G_GROUND_RAYLEIGH_SR_OBSERVATION_CHECKPOINT_SCHEMA_VERSION:
@@ -1749,7 +1763,9 @@ def _validate_checkpoint_schema(metadata):
             "routing_cost_attribution_contract_version": (
                 ROUTING_COST_ATTRIBUTION_CONTRACT_VERSION
             ),
-            "routing_reward_contract_version": ROUTING_REWARD_CONTRACT_VERSION,
+            "routing_reward_contract_version": routing_mode_metadata(
+                metadata.get("routing_mode")
+            ).get("routing_reward_contract_version", ROUTING_REWARD_CONTRACT_VERSION),
             "routing_state_schema_version": ROUTING_STATE_SCHEMA_VERSION,
             "packet_qos_contract_version": PACKET_QOS_CONTRACT_VERSION,
         }

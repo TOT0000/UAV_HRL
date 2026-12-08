@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from types import MappingProxyType
+from routing_modes import routing_mode_metadata
 
 from movement_feature_schema import movement_state_dimension
 from experiment_defaults import DEFAULT_SR_SPEED_MPS
@@ -1207,6 +1208,8 @@ def routing_agent_configuration(method_spec: MethodSpec, training_config=None) -
     )
     learned = method_spec.learns_routing
     return {
+        **(routing_mode_metadata(resolved.get("routing_mode"))
+           if resolved.get("routing_mode") == "range_progress" else {}),
         "routing_agent_kind": method_spec.routing,
         "routing_learner_enabled": bool(learned),
         "routing_optimizer_update_scope": (
@@ -1254,13 +1257,17 @@ def routing_agent_configuration(method_spec: MethodSpec, training_config=None) -
         "tau": ROUTING_TAU if learned else None,
         "target_update_scope": "after_each_optimizer_event" if learned else None,
         "routing_mask_scope": ROUTING_MASK_SCOPE,
-        "mutual_next_hop_guard_default_enabled": True,
+        "mutual_next_hop_guard_default_enabled": (
+            resolved.get("routing_mode", "gs_reachable") != "range_progress"
+        ),
         "mutual_next_hop_guard_version": MUTUAL_NEXT_HOP_GUARD_VERSION,
         "mutual_next_hop_guard_fingerprint": (
             MUTUAL_NEXT_HOP_GUARD_FINGERPRINT
         ),
         "routing_replay_mask_contract_version": (
-            ROUTING_REPLAY_MASK_CONTRACT_VERSION
+            routing_mode_metadata(resolved.get("routing_mode")).get(
+                "routing_replay_mask_contract_version", ROUTING_REPLAY_MASK_CONTRACT_VERSION
+            )
         ),
         "default_sr_speed_mps": DEFAULT_SR_SPEED_MPS,
     }
@@ -1307,7 +1314,7 @@ def effective_training_config(config, method_spec: MethodSpec) -> dict:
     values["exploration_schedule_configuration"] = (
         exploration_schedule_configuration(config, method_spec)
     )
-    values.update(comparison_method_configuration(method_spec))
+    values.update(comparison_method_configuration(method_spec, config))
     configured_coefficients = {
         "c9": MOVEMENT_CONSTRAINT_WEIGHT_C9,
         "c10": MOVEMENT_CONSTRAINT_WEIGHT_C10,
@@ -1346,7 +1353,7 @@ def search_controller_contract_metadata():
         "training_environment_height_m": int(ENVIRONMENT_HEIGHT_M),
         "environment_size_observed_by_policy": False,
     }
-def comparison_method_configuration(method_spec: MethodSpec) -> dict:
+def comparison_method_configuration(method_spec: MethodSpec, training_config=None) -> dict:
     """Resolve orthogonal comparison strategies and shared assignment constants."""
 
     method_spec = MethodSpec.parse(method_spec.method_id)
@@ -1635,4 +1642,9 @@ def comparison_method_configuration(method_spec: MethodSpec) -> dict:
         configuration["dinkelbach_update_interval_episodes"] = (
             method_spec.dinkelbach_update_interval_episodes
         )
+    values = (
+        training_config if isinstance(training_config, dict)
+        else vars(training_config) if training_config is not None else {}
+    )
+    configuration.update(routing_mode_metadata(values.get("routing_mode")))
     return configuration
