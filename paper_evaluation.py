@@ -22,6 +22,10 @@ from Channel_model import (
     validate_transmit_power_dbm,
 )
 from evaluation_metrics import write_evaluation_outputs
+from delay_diagnostics import (
+    DELAY_DIAGNOSTIC_SCHEMA_VERSION,
+    DelayDiagnosticRunWriter,
+)
 from evaluation_selection import (
     DEFAULT_ENVIRONMENT_SIZES_M,
     DEFAULT_FIXED_ROI_COUNTS,
@@ -150,7 +154,10 @@ PAPER_EVALUATION_SUITES = {
         "kind": "training_history",
     },
     "uav_trajectory_snapshots": {
-        "methods": ("td3_dinkelbach",),
+        "methods": (
+            "td3_dinkelbach",
+            "kkm_random_action_random_routing",
+        ),
         "kind": "trajectory",
         "requires_manifest": True,
     },
@@ -471,6 +478,7 @@ def evaluation_sweep_points(
         "environment_size",
         "communication_resource",
         "sr_speed",
+        "trajectory",
     }:
         raise ValueError(
             "RoI selectors are unavailable for this suite"
@@ -500,11 +508,15 @@ def evaluation_sweep_points(
     if kind == "training_history":
         return ({"point_id": "training_history", "overrides": {}},)
     if kind == "trajectory":
+        fixed_num_gt = (
+            None if roi_counts is None else int(tuple(roi_counts)[0])
+        )
         return (
             {
                 "point_id": "trajectory",
                 "overrides": {},
                 "snapshot_times_seconds": TRAJECTORY_SNAPSHOT_SECONDS,
+                "fixed_num_gt": fixed_num_gt,
             },
         )
     if kind == "arrival":
@@ -1016,10 +1028,12 @@ def run_paper_evaluation(
     allow_registered_fixed_roi_method=False,
     flatten_single_point=False,
     collect_search_diagnostics=False,
+    collect_delay_diagnostics=False,
     routing_loop_diagnostics=None,
     mutual_next_hop_guard=True,
     task_reassignment_trigger_mode=None,
     task_reassignment_interval_seconds=None,
+    routing_mode=None,
 ):
     from mutual_next_hop_guard import (
         evaluation_routing_strategy_info,
@@ -1042,6 +1056,7 @@ def run_paper_evaluation(
     resource_suite = definition["kind"] == "communication_resource"
     sr_speed_suite = definition["kind"] == "sr_speed"
     collect_search_diagnostics = bool(collect_search_diagnostics)
+    collect_delay_diagnostics = bool(collect_delay_diagnostics)
     if collect_search_diagnostics and suite != "environment_size":
         raise ValueError(
             "Search diagnostics are available only for environment_size"
@@ -1091,12 +1106,19 @@ def run_paper_evaluation(
             if roi_counts is None
             else resolve_roi_counts(roi_counts=roi_counts)
         )
+    elif definition["kind"] == "trajectory":
+        selected_roi_counts = (
+            None if roi_counts is None else resolve_roi_counts(roi_counts=roi_counts)
+        )
+        if selected_roi_counts is not None and len(selected_roi_counts) != 1:
+            raise ValueError("uav_trajectory_snapshots requires exactly one RoI count")
     else:
         selected_roi_counts = None
     if (
         suite not in {"fixed_roi", "environment_size"}
         and not resource_suite
         and not sr_speed_suite
+        and definition["kind"] != "trajectory"
         and roi_counts is not None
     ):
         raise ValueError(
@@ -1173,7 +1195,10 @@ def run_paper_evaluation(
             requested_reassignment_interval_seconds
         ),
     )
-    routing_mode = saved_routing_mode(context.get("resolved") or {})
+    saved_mode = saved_routing_mode(context.get("resolved") or {})
+    routing_mode = (
+        saved_mode if routing_mode is None else normalize_routing_mode(routing_mode)
+    )
     if routing_mode == RANGE_PROGRESS_ROUTING_MODE:
         mutual_next_hop_guard = False
         evaluation_routing_strategy = evaluation_routing_strategy_info(False)
@@ -1434,6 +1459,7 @@ def run_paper_evaluation(
         manifest.save(point_dir / "scenario_manifest.json")
         packet_outcomes_path = point_dir / "packet_outcomes.jsonl"
         search_diagnostics_path = point_dir / "search_diagnostics.jsonl"
+        delay_writer = None
         with ExitStack() as stack:
             outcome_writer = stack.enter_context(
                 PacketOutcomeJsonlWriter(packet_outcomes_path)
@@ -1443,6 +1469,11 @@ def run_paper_evaluation(
                     SearchDiagnosticsJsonlWriter(search_diagnostics_path)
                 )
                 if collect_search_diagnostics
+                else None
+            )
+            delay_writer = (
+                stack.enter_context(DelayDiagnosticRunWriter(point_dir))
+                if collect_delay_diagnostics
                 else None
             )
             result = train(
@@ -1483,6 +1514,10 @@ def run_paper_evaluation(
                     search_writer.write if search_writer is not None else None
                 ),
                 collect_sr_speed_diagnostics=sr_speed_suite,
+                collect_delay_diagnostics=collect_delay_diagnostics,
+                delay_diagnostic_sink=(
+                    delay_writer.write_episode if delay_writer is not None else None
+                ),
                 llm_artifact_dir=(
                     context["run_dir"] / "llm_artifact"
                     if method.llm_enabled
@@ -1541,6 +1576,9 @@ def run_paper_evaluation(
         diagnostic_outputs = write_packet_routing_diagnostic_artifacts(
             point_dir,
             outcome_writer.routing_diagnostics(),
+        )
+        delay_diagnostic_outputs = (
+            delay_writer.output_paths() if delay_writer is not None else {}
         )
         routing_q_score_outputs = _write_routing_q_score_outputs(
             point_dir, method, result
@@ -1652,6 +1690,16 @@ def run_paper_evaluation(
             "evaluation_routing_strategy_scope": evaluation_routing_strategy[
                 "scope"
             ],
+            "delay_diagnostics_enabled": bool(collect_delay_diagnostics),
+            "delay_diagnostic_schema_version": (
+                DELAY_DIAGNOSTIC_SCHEMA_VERSION
+                if collect_delay_diagnostics
+                else None
+            ),
+            "delay_diagnostic_outputs": {
+                key: str(value)
+                for key, value in delay_diagnostic_outputs.items()
+            },
             **deployment_provenance,
             **(
                 {
@@ -1729,6 +1777,7 @@ def run_paper_evaluation(
         if collect_search_diagnostics:
             outputs["search_diagnostics_jsonl"] = search_diagnostics_path.resolve()
         outputs.update(diagnostic_outputs)
+        outputs.update(delay_diagnostic_outputs)
         outputs.update(routing_q_score_outputs)
         outputs.update(sr_speed_outputs)
         trajectories = [
@@ -1773,6 +1822,12 @@ def run_paper_evaluation(
                 "evaluation_routing_strategy_scope": evaluation_routing_strategy[
                     "scope"
                 ],
+                "delay_diagnostics_enabled": bool(collect_delay_diagnostics),
+                "delay_diagnostic_schema_version": (
+                    DELAY_DIAGNOSTIC_SCHEMA_VERSION
+                    if collect_delay_diagnostics
+                    else None
+                ),
                 "checkpoint_episode": context["checkpoint_episode"],
                 "checkpoint_path": (
                     str(context["checkpoint"]) if checkpoint_required else None

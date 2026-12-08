@@ -98,6 +98,29 @@ def test_new_roi_at_25_does_not_shift_periodic_boundary_at_30():
     assert trigger["scheduled_time_seconds"] == pytest.approx(30.0)
 
 
+def test_twenty_second_schedule_stays_at_40_after_new_roi_at_25():
+    env = _boundary_env(interval=20)
+    # Consume the first origin-anchored occurrence.
+    assert env.prepare_next_movement_interval(20) is True
+    assert env.assign_tasks.call_args.kwargs["trigger"][
+        "scheduled_time_seconds"
+    ] == pytest.approx(20.0)
+
+    env.need_reassign = True
+    env.pending_assignment_events = [
+        {"event": "new_roi_discovered", "time_seconds": 25.0, "roi_id": 7}
+    ]
+    assert env.prepare_next_movement_interval(25) is True
+    assert "trigger" not in env.assign_tasks.call_args.kwargs
+
+    env.need_reassign = False
+    env.pending_assignment_events = []
+    assert env.prepare_next_movement_interval(40) is True
+    assert env.assign_tasks.call_args.kwargs["trigger"][
+        "scheduled_time_seconds"
+    ] == pytest.approx(40.0)
+
+
 def test_same_boundary_new_roi_and_periodic_are_one_assignment_with_both_reasons():
     env = _periodic_env()
     env.current_time = 30.0

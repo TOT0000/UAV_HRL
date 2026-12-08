@@ -1018,6 +1018,24 @@ python -X utf8 run_paper_evaluation.py td3_dinkelbach --run-dir results/td3_dink
 python -X utf8 run_paper_evaluation.py kkm_random_action_random_routing --suite fixed_roi --manifest-seed 20260817
 ```
 
+`uav_trajectory_snapshots` also accepts the registered checkpoint-free
+`kkm_random_action_random_routing` baseline.  It uses the same K-KM assignment,
+projected random movement, random routing, manifest, routing mode, and task
+reassignment lifecycle as ordinary evaluation; do not pass `--run-dir` or a
+checkpoint selector for this method.  `--roi-count`, `--episodes`,
+`--episode-seconds`, `--task-reassignment-trigger-mode`,
+`--task-reassignment-interval-seconds`, and `--routing-mode` are available to
+both learned and pure-random trajectory runs.
+
+The optional `--collect-delay-diagnostics` observer writes
+`delay_diagnostic_summary.json`, `hol_blocking_events.csv`, and
+`violated_packet_context.csv` beside the ordinary trajectory and packet
+artifacts.  The observer records physical reachability, routing-mode
+reachability, actual legal next hops, first deadline-violation context, and
+deadline-clipped exposure behind a blocked HOL packet.  These are
+observational associations, not causal labels; the switch is off by default
+and neither changes actions nor samples randomness.
+
 The environment-size sweep evaluates the same frozen policy and task/routing
 contracts on square maps of 750, 1000, 1250, 1500, 1750, and 2000 metres. It
 uses one fixed RoI count (8 by default) and never forms a map-size/RoI Cartesian

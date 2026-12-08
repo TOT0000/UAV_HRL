@@ -21,6 +21,7 @@ from paper_evaluation import (
     evaluation_sweep_points,
     run_paper_evaluation,
 )
+from routing_modes import ROUTING_MODES
 
 
 COMMUNICATION_RESOURCE_SUITES = {
@@ -63,6 +64,20 @@ def build_parser():
     parser.add_argument("--episodes", type=int)
     parser.add_argument("--episode-seconds", type=int)
     parser.add_argument("--collect-search-diagnostics", action="store_true")
+    parser.add_argument(
+        "--collect-delay-diagnostics",
+        action="store_true",
+        help=(
+            "write observational delay/HOL/connectivity diagnostics; this does "
+            "not alter routing or packet service"
+        ),
+    )
+    parser.add_argument(
+        "--routing-mode",
+        choices=ROUTING_MODES,
+        default=None,
+        help="optional evaluation routing-mode override",
+    )
     parser.add_argument(
         "--mutual-next-hop-guard", choices=("on", "off"), default="on"
     )
@@ -156,6 +171,7 @@ def main(argv=None):
     if explicit_roi and args.suite not in {
         "fixed_roi",
         "environment_size",
+        "uav_trajectory_snapshots",
         *COMMUNICATION_RESOURCE_SUITES,
         SR_SPEED_SUITE,
     }:
@@ -171,6 +187,14 @@ def main(argv=None):
     roi_counts = None
     if args.suite == "fixed_roi":
         roi_counts = resolve_roi_counts(args.roi_count, args.roi_counts)
+    elif args.suite == "uav_trajectory_snapshots":
+        roi_counts = (
+            None
+            if not explicit_roi
+            else resolve_roi_counts(args.roi_count, args.roi_counts)
+        )
+        if roi_counts is not None and len(roi_counts) != 1:
+            raise ValueError("uav_trajectory_snapshots requires one --roi-count")
     elif args.suite == SR_SPEED_SUITE:
         roi_counts = resolve_roi_counts(args.roi_count, args.roi_counts)
     elif (
@@ -316,6 +340,7 @@ def main(argv=None):
         environment_sizes_m=environment_sizes_m,
         episode_horizons_s=episode_horizons_s,
         collect_search_diagnostics=args.collect_search_diagnostics,
+        collect_delay_diagnostics=args.collect_delay_diagnostics,
         deadline_seconds=args.deadline_seconds,
         bandwidth_mhz=args.bandwidth_mhz,
         sr_tx_power_dbm=args.sr_tx_power_dbm,
@@ -331,6 +356,7 @@ def main(argv=None):
         task_reassignment_interval_seconds=(
             args.task_reassignment_interval_seconds
         ),
+        routing_mode=args.routing_mode,
     )
     print(json.dumps(result, ensure_ascii=False))
     return 0

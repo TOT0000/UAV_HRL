@@ -37,6 +37,7 @@ from dinkelbach_blocks import (
     dinkelbach_config_metadata,
     validate_dinkelbach_config,
 )
+from delay_diagnostics import DelayDiagnosticEpisodeCollector
 from Packet_scheduler_v1 import (
     EPISODE_INJECTION_CUTOFF_SECONDS,
     PACKET_ENGINE_CHECKPOINT_SCHEMA_VERSION,
@@ -1065,6 +1066,7 @@ def _run_routing_slot(
     record_current_expected_capacities=False,
     stall_diagnostic_context=None,
     routing_loop_diagnostics=None,
+    delay_diagnostics=None,
     mutual_next_hop_guard=False,
 ):
     del routing_masks
@@ -1190,6 +1192,19 @@ def _run_routing_slot(
             start_of_slot_hol_by_sender=start_of_slot_hol_by_sender,
             selection_context=selection_context,
         )
+    if delay_diagnostics is not None:
+        delay_diagnostics.observe_slot_selection(
+            env=env,
+            packet_engine=packet_engine,
+            current_time=float(current_time),
+            slot_index=int(absolute_slot),
+            physical_masks=physical_masks,
+            effective_masks=effective_masks,
+            applied_effective_masks=applied_effective_masks,
+            selection_masks=selection_masks,
+            selected_actions=next_hops,
+            selection_context=selection_context,
+        )
     if routing_decision_observer is not None:
         for uid in routing_decision_uav_ids:
             hol = start_of_slot_hol_by_sender[uid]
@@ -1296,6 +1311,22 @@ def _run_routing_slot(
                 tag_gt=int(env.num_GT),
                 packet_id=None,
             )
+    def observe_hop(event):
+        if routing_loop_diagnostics is not None:
+            routing_loop_diagnostics.observe_hop_event(event)
+        if delay_diagnostics is not None:
+            delay_diagnostics.observe_hop_event(
+                event, packet_engine=packet_engine
+            )
+
+    def observe_held_action(event):
+        if routing_loop_diagnostics is not None:
+            routing_loop_diagnostics.observe_held_action_packet(event)
+        if delay_diagnostics is not None:
+            delay_diagnostics.observe_held_action_packet(
+                event, packet_engine=packet_engine, env=env
+            )
+
     slot_result = packet_engine.serve_event_driven_slot(
         env,
         next_hops,
@@ -1313,16 +1344,23 @@ def _run_routing_slot(
         ),
         stall_diagnostic_context=stall_diagnostic_context,
         uav_hop_observer=(
-            routing_loop_diagnostics.observe_hop_event
-            if routing_loop_diagnostics is not None
+            observe_hop
+            if routing_loop_diagnostics is not None or delay_diagnostics is not None
             else None
         ),
         held_action_packet_observer=(
-            routing_loop_diagnostics.observe_held_action_packet
-            if routing_loop_diagnostics is not None
+            observe_held_action
+            if routing_loop_diagnostics is not None or delay_diagnostics is not None
             else None
         ),
     )
+    if delay_diagnostics is not None:
+        delay_diagnostics.observe_slot_result(
+            env=env,
+            packet_engine=packet_engine,
+            slot_result=slot_result,
+            end_time=float(current_time) + step_time,
+        )
     if routing_slot_observer is not None:
         routing_slot_observer(
             first_gen_slot_service_record(
@@ -2800,6 +2838,8 @@ def train(
     routing_loop_diagnostics=None,
     mutual_next_hop_guard=None,
     reward_step_record_sink=None,
+    collect_delay_diagnostics=False,
+    delay_diagnostic_sink=None,
 ):
     if config is None:
         raise ValueError(
@@ -2808,6 +2848,11 @@ def train(
         )
     method_spec = method_spec or MethodSpec()
     formal_evaluation = bool(formal_evaluation)
+    collect_delay_diagnostics = bool(collect_delay_diagnostics)
+    if collect_delay_diagnostics and not evaluation:
+        raise ValueError("delay diagnostics are available only during evaluation")
+    if delay_diagnostic_sink is not None and not collect_delay_diagnostics:
+        raise ValueError("delay_diagnostic_sink requires collect_delay_diagnostics=True")
     from mutual_next_hop_guard import (
         checkpoint_training_routing_strategy,
         evaluation_routing_strategy_info,
@@ -3619,6 +3664,7 @@ def train(
     sr_movement_episode_summaries = []
     dual_task_service_diagnostics = []
     trajectory_artifacts = []
+    delay_diagnostic_artifacts = []
     packet_outcome_artifacts = (
         [] if packet_outcome_mode == PACKET_OUTCOME_MODE_BOUNDED else None
     )
@@ -3925,6 +3971,17 @@ def train(
             empty_dual_task_accumulator() if collect_sr_speed_diagnostics else None
         )
         packet_engine.reset_packet_state()
+        delay_diagnostic_collector = (
+            DelayDiagnosticEpisodeCollector(
+                scenario_id=scenario_id,
+                episode_index=episode,
+                routing_mode=config.routing_mode,
+                num_uav=env.num_UAV,
+            )
+            if collect_delay_diagnostics
+            else None
+        )
+        packet_engine.delay_diagnostic_observer = delay_diagnostic_collector
         if routing_loop_diagnostics is not None:
             routing_loop_diagnostics.begin_episode(
                 roi_count=int(env.num_GT),
@@ -4628,6 +4685,7 @@ def train(
                         "slot_index": absolute_slot,
                     },
                     routing_loop_diagnostics=routing_loop_diagnostics,
+                    delay_diagnostics=delay_diagnostic_collector,
                     mutual_next_hop_guard=mutual_next_hop_guard,
                 )
                 ddqn_action_selections += action_selections
@@ -5347,6 +5405,18 @@ def train(
         packet_metrics = packet_engine.finalize_episode(
             float(config.episode_seconds)
         )
+        if delay_diagnostic_collector is not None:
+            delay_payload = delay_diagnostic_collector.finish(
+                packet_engine=packet_engine,
+                env=env,
+                end_time=float(config.episode_seconds),
+                packet_metrics=packet_metrics,
+            )
+            if delay_diagnostic_sink is None:
+                delay_diagnostic_artifacts.append(delay_payload)
+            else:
+                delay_diagnostic_sink(delay_payload)
+            packet_engine.delay_diagnostic_observer = None
         if routing_loop_diagnostics is not None:
             routing_loop_diagnostics.end_episode(packet_engine.packet_outcomes)
         if not evaluation and method_spec.learns_routing:
@@ -5731,6 +5801,7 @@ def train(
             {
                 **routing_mode_metadata(config.routing_mode),
                 "method_id": method_spec.method_id,
+                "delay_diagnostics_enabled": bool(collect_delay_diagnostics),
                 **(
                     {
                         "mutual_next_hop_guard_enabled": bool(
@@ -7116,7 +7187,9 @@ def train(
             }
             for artifact in trajectory_artifacts
         ],
+        "delay_diagnostic_artifacts": delay_diagnostic_artifacts,
         "run_metadata": {
+            "delay_diagnostics_enabled": bool(collect_delay_diagnostics),
             "visual_sensing_contract_version": VISUAL_SENSING_CONTRACT_VERSION,
             "visual_sensing_configuration": visual_sensing_metadata(),
             **experiment_identity,

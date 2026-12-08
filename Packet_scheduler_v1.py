@@ -298,6 +298,7 @@ class PacketEngine:
         enable_packet_diagnostic_artifacts=False,
         packet_deadline_policy=PACKET_DEADLINE_POLICY_DROP,
         routing_mode=DEFAULT_ROUTING_MODE,
+        delay_diagnostic_observer=None,
     ):
         self.routing_mode = normalize_routing_mode(routing_mode)
         self.step_time = float(step_time)
@@ -309,6 +310,7 @@ class PacketEngine:
         self.enable_packet_diagnostic_artifacts = bool(
             enable_packet_diagnostic_artifacts
         )
+        self.delay_diagnostic_observer = delay_diagnostic_observer
         if packet_deadline_policy not in {
             PACKET_DEADLINE_POLICY_DROP,
             PACKET_DEADLINE_POLICY_CONTINUE,
@@ -1099,6 +1101,9 @@ class PacketEngine:
         self.uav_queues[uav_id].append(pkt)
         self.backlog_bits[uav_id] += max(float(pkt.get("rem_bits", 0.0)), 0.0)
         self._mark_queue_topology_changed(uav_id=uav_id)
+        observer = self.delay_diagnostic_observer
+        if observer is not None:
+            observer.observe_uav_enqueue(pkt, uav_id, queue_enter_time)
 
     def _new_packet(
         self,
@@ -1235,6 +1240,9 @@ class PacketEngine:
         self.packet_pool.append(pkt)
         self._active_idx.add(pool_idx)
         self._register_packet_deadline(pkt)
+        observer = self.delay_diagnostic_observer
+        if observer is not None:
+            observer.observe_packet_created(pkt)
         self._next_pkt_id += 1
         return pkt
 
@@ -1859,6 +1867,14 @@ class PacketEngine:
         remove_from_queue=True,
         reason="deadline",
     ):
+        observer = self.delay_diagnostic_observer
+        if observer is not None:
+            observer.observe_terminal_violation(
+                packet_engine=self,
+                pkt=pkt,
+                current_time=float(current_time),
+                reason=reason,
+            )
         if not self._count_violation(pkt, dropped=(reason != "late_delivered")):
             return None
         task_type = self._task_norm(pkt.get("task_type", "COM"))
@@ -4248,6 +4264,17 @@ class PacketEngine:
                 and link not in nextafter_completion_links
                 for link, completion_time in completion_times.items()
             )
+            delay_observer = self.delay_diagnostic_observer
+            if delay_observer is not None:
+                delay_observer.observe_service_segment(
+                    packet_engine=self,
+                    env=env,
+                    start_time=t,
+                    end_time=next_time,
+                    rates_bps=rates_bps,
+                    packets_by_link=packets_by_link,
+                    completion_times=completion_times,
+                )
             if bool(collect_first_gen_event_diagnostics):
                 # Events at t have already been materialized/expired.  The
                 # HOL observed here therefore exists throughout [t,next_time)
@@ -4469,6 +4496,12 @@ class PacketEngine:
                         slot_start=slot_start,
                         uav_hop_observer=uav_hop_observer,
                     )
+            if delay_observer is not None:
+                delay_observer.observe_event_boundary(
+                    packet_engine=self,
+                    env=env,
+                    current_time=t,
+                )
             consumed_events = materialize_due(t)
             expired_packets = append_expirations(t)
             record_iteration_progress(
