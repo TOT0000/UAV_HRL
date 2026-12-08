@@ -85,6 +85,8 @@ def test_contracts_guard_resolution_and_exact_resume():
     assert loose["mutual_next_hop_guard_default_enabled"] is False
     assert strict["routing_reward_progress_beta"] == 0.
     assert loose["routing_reward_contract_version"] != strict["routing_reward_contract_version"]
+    assert "slot_total_all_useful_bits" in strict["routing_reward_formula"]
+    assert "slot_total_all_useful_bits" in loose["routing_reward_formula"]
     assert loose["routing_agent_configuration"]["routing_mode"] == "range_progress"
     assert loose["td3_delay_cost_enabled"] == strict["td3_delay_cost_enabled"]
     assert resolve_routing_guard("range_progress") is False

@@ -65,13 +65,19 @@ def event_time_tolerance_seconds(*values):
     return max(EVENT_TIME_EPS, 32.0 * math.ulp(max(scale, 1.0)))
 
 
-def timely_useful_bits_routing_reward(timely_useful_bits):
-    """Convert the authoritative slot goodput numerator into routing reward."""
+def complete_useful_bits_routing_reward(complete_useful_bits):
+    """Convert complete GS-delivered useful bits into routing reward."""
 
-    bits = float(timely_useful_bits)
+    bits = float(complete_useful_bits)
     if not math.isfinite(bits) or bits < 0.0:
-        raise ValueError("timely useful bits must be finite and non-negative")
+        raise ValueError("complete useful bits must be finite and non-negative")
     return bits / ROUTING_REWARD_BITS_PER_UNIT
+
+
+def timely_useful_bits_routing_reward(timely_useful_bits):
+    """Backward-compatible scalar converter; new code must pass complete bits."""
+
+    return complete_useful_bits_routing_reward(timely_useful_bits)
 
 
 def packet_useful_bits_for_routing_progress(pkt):
@@ -2797,8 +2803,8 @@ class PacketEngine:
         result["cost_by_sender"] = defaultdict(float)
         for sender in frozen_hol:
             result["cost_by_sender"][sender] += 0.0
-        global_reward = timely_useful_bits_routing_reward(
-            result["total_timely_useful_bits"]
+        global_reward = complete_useful_bits_routing_reward(
+            result["total_all_useful_bits"]
         )
         result["delivery_routing_reward"] = global_reward
         result["global_routing_reward"] = global_reward
@@ -4559,8 +4565,8 @@ class PacketEngine:
                 active_link_totals.items(), key=lambda item: item[0]
             )
         ]
-        global_reward = timely_useful_bits_routing_reward(
-            result["total_timely_useful_bits"]
+        global_reward = complete_useful_bits_routing_reward(
+            result["total_all_useful_bits"]
         )
         result["delivery_routing_reward"] = global_reward
         result["global_routing_reward"] = global_reward

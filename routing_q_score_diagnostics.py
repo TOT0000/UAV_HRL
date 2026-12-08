@@ -14,7 +14,7 @@ ROUTING_Q_SCORE_DIAGNOSTIC_CONTRACT_VERSION = (
     "uav-hrl-routing-q-score-diagnostics-v2"
 )
 ROUTING_TRAINING_DIAGNOSTIC_CONTRACT_VERSION = (
-    "uav-hrl-routing-training-diagnostics-v3"
+    "uav-hrl-routing-training-diagnostics-v4-complete-delivery"
 )
 ROUTING_Q_SCORE_DIAGNOSTIC_DEFINITIONS = {
     "routing_q_r_definition": "raw reward critic output Q_r(s,a)",
@@ -174,7 +174,7 @@ class RoutingTrainingEpisodeDiagnostics:
 
     def __init__(self):
         self._samples = {name: [] for name in self._SAMPLE_FIELDS}
-        self.slot_timely_useful_bits = []
+        self.slot_complete_useful_bits = []
         self.slot_delivery_rewards = []
         self.slot_progress_rewards = []
         self.slot_total_rewards = []
@@ -193,12 +193,12 @@ class RoutingTrainingEpisodeDiagnostics:
 
     def add_slot(
         self,
-        timely_useful_bits,
+        complete_useful_bits,
         delivery_reward,
         progress_reward=0.0,
         total_reward=None,
     ):
-        bits = float(timely_useful_bits)
+        bits = float(complete_useful_bits)
         delivery_reward = float(delivery_reward)
         progress_reward = float(progress_reward)
         total_reward = (
@@ -224,7 +224,7 @@ class RoutingTrainingEpisodeDiagnostics:
             abs_tol=1e-12,
         ):
             raise ValueError("routing total reward must equal delivery plus progress")
-        self.slot_timely_useful_bits.append(bits)
+        self.slot_complete_useful_bits.append(bits)
         self.slot_delivery_rewards.append(delivery_reward)
         self.slot_progress_rewards.append(progress_reward)
         self.slot_total_rewards.append(total_reward)
@@ -335,9 +335,9 @@ class RoutingTrainingEpisodeDiagnostics:
             self._samples["cost_loss"].append(float(event["cost_loss"]))
 
     def summary(self, **lifecycle):
-        slot_bits = _distribution(self.slot_timely_useful_bits)
+        slot_bits = _distribution(self.slot_complete_useful_bits)
         slot_kbits = _distribution(
-            [value / 1000.0 for value in self.slot_timely_useful_bits]
+            [value / 1000.0 for value in self.slot_complete_useful_bits]
         )
         slot_delivery_reward = _distribution(self.slot_delivery_rewards)
         slot_progress_reward = _distribution(self.slot_progress_rewards)
@@ -345,8 +345,8 @@ class RoutingTrainingEpisodeDiagnostics:
         slot_count = len(self.slot_total_rewards)
         return {
             "schema_version": ROUTING_TRAINING_DIAGNOSTIC_CONTRACT_VERSION,
-            "slot_timely_useful_bits": slot_bits,
-            "slot_timely_useful_kbits": slot_kbits,
+            "slot_complete_useful_bits": slot_bits,
+            "slot_complete_useful_kbits": slot_kbits,
             "slot_global_reward": slot_delivery_reward,
             "slot_delivery_reward": slot_delivery_reward,
             "slot_progress_reward": slot_progress_reward,

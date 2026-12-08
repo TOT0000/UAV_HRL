@@ -5,8 +5,8 @@ task reassignment with `--routing-mode` when starting a new training run.
 
 | Mode | Routing reward | Candidate forwarding links |
 | --- | --- | --- |
-| `gs_reachable` (default) | Shared timely useful bits delivered to GS / 10000 | Physical links, strictly closer to GS, with a lock-compatible path to GS; existing mutual-hop guard defaults to on |
-| `range_progress` | Shared timely-delivery reward plus sender-local completed-hop GS progress, coefficient 1 | Finite positive-capacity links within the inclusive 400 m 3-D range; no GS-direction, reachability or mutual-hop gate |
+| `gs_reachable` (default) | Shared timely plus late complete useful bits delivered to GS / 10000 | Physical links, strictly closer to GS, with a lock-compatible path to GS; existing mutual-hop guard defaults to on |
+| `range_progress` | Shared complete-delivery reward plus sender-local completed-hop GS progress, coefficient 1 | Finite positive-capacity links within the inclusive 400 m 3-D range; no GS-direction, reachability or mutual-hop gate |
 
 Both modes preserve the partial-packet receiver lock, forwarding-only action
 selection (WAIT when no forwarding candidate is available), queue/service
@@ -20,7 +20,8 @@ UAV's transition in the completion slot, including cross-slot transmissions.
 FOV useful bits use the packet's capture-time coverage. S2U/S2G are excluded;
 late U2U/U2G completions retain progress credit. Distance differences are signed
 and not clipped: approaching GS is positive, moving away is negative. The
-shared delivery reward counts only timely complete delivery. The episode
+shared delivery reward counts timely plus late complete delivery; late packets
+remain violations under the separate Safe-DDQN cost. The episode
 total counts the shared delivery term once per slot, plus all sender progress.
 
 ```powershell

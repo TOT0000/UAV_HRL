@@ -10,7 +10,7 @@ from Packet_scheduler_v1 import (
     canonical_routing_gs_progress,
     completed_hop_gs_progress,
     packet_useful_bits_for_routing_progress,
-    timely_useful_bits_routing_reward,
+    complete_useful_bits_routing_reward,
 )
 from communication_contract import normalized_gs_progress
 from experiment_config import (
@@ -89,12 +89,12 @@ class GroundStationProgressHelperTest(unittest.TestCase):
 
 
 class RoutingRewardAndStateContractTest(unittest.TestCase):
-    def test_delivery_reward_uses_timely_useful_gs_bits_with_fixed_scale(self):
+    def test_delivery_reward_uses_complete_useful_gs_bits_with_fixed_scale(self):
         self.assertEqual(ROUTING_REWARD_BITS_PER_UNIT, 10_000.0)
-        self.assertEqual(timely_useful_bits_routing_reward(0.0), 0.0)
-        self.assertEqual(timely_useful_bits_routing_reward(50_000.0), 5.0)
-        self.assertEqual(timely_useful_bits_routing_reward(150_000.0), 15.0)
-        self.assertTrue(ROUTING_REWARD_CONTRACT_VERSION.endswith("v11"))
+        self.assertEqual(complete_useful_bits_routing_reward(0.0), 0.0)
+        self.assertEqual(complete_useful_bits_routing_reward(50_000.0), 5.0)
+        self.assertEqual(complete_useful_bits_routing_reward(150_000.0), 15.0)
+        self.assertTrue(ROUTING_REWARD_CONTRACT_VERSION.endswith("v12"))
 
     def test_completed_hop_progress_is_signed_unclipped_3d_and_uses_frozen_payload(self):
         env = SimpleNamespace(
@@ -214,7 +214,7 @@ class QosAndCheckpointContractTest(unittest.TestCase):
         self.assertEqual(DEADLINE_SWEEP_INJECTION_CUTOFF_SECONDS, 499.97)
 
     def test_schema_21_and_90d_current_schema_are_rejected(self):
-        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 38)
+        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 40)
         with self.assertRaisesRegex(RuntimeError, "mission-clock S2G"):
             _validate_checkpoint_schema({"checkpoint_schema_version": 37})
         with self.assertRaisesRegex(RuntimeError, "timely-only routing reward replay"):

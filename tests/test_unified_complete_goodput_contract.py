@@ -157,12 +157,12 @@ def test_schedule_identity_and_old_first_gen_exact_resume_is_rejected():
     assert identity["call_schedule_version"] == LLM_EXPLORER_CALL_SCHEDULE_VERSION
 
 
-def test_late_complete_bits_feed_movement_but_not_routing_reward():
+def test_late_complete_bits_feed_movement_and_routing_reward():
     slot = {
         "total_timely_useful_bits": 0.0,
         "total_late_useful_bits": 250_000.0,
         "total_all_useful_bits": 250_000.0,
-        "global_routing_reward": 0.0,
+        "global_routing_reward": 25.0,
     }
     delivered_mbits = _movement_complete_useful_bits(slot) / 1e6
     movement_reward = _interval_reward(
@@ -177,7 +177,7 @@ def test_late_complete_bits_feed_movement_but_not_routing_reward():
     )
     assert delivered_mbits == pytest.approx(0.25)
     assert movement_reward == pytest.approx(0.25)
-    assert slot["global_routing_reward"] == 0.0
+    assert slot["global_routing_reward"] == pytest.approx(25.0)
 
 
 def test_partial_or_unfinished_bits_are_not_movement_goodput():
@@ -266,8 +266,8 @@ def _complete_delivery_slot(
     packet_engine.com_late_delivered_bits += 500_000.0
     packet_engine.total_late_useful_bits += 500_000.0
     packet_engine.total_all_useful_bits += 750_000.0
-    # Only the timely quarter-Mbit contributes to the routing reward.
-    return 750_000.0, 25.0, 0, []
+    # Timely and late complete useful bits both contribute to routing reward.
+    return 750_000.0, 75.0, 0, []
 
 
 @pytest.mark.parametrize("method_id", ["td3_dinkelbach", "ddpg_dinkelbach"])

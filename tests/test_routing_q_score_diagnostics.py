@@ -291,6 +291,8 @@ class RoutingTrainingDiagnosticTest(unittest.TestCase):
         self.assertGreater(summary["legal_qc_above_one_fraction"], 0.0)
         self.assertEqual(summary["slot_zero_reward_fraction"], 0.5)
         self.assertEqual(summary["slot_global_reward"]["max"], 5.0)
+        self.assertEqual(summary["slot_complete_useful_bits"]["max"], 50_000.0)
+        self.assertNotIn("slot_timely_useful_bits", summary)
         self.assertEqual(
             summary["representative_cases"][0]["hol_task_type"], "EMPTY"
         )

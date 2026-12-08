@@ -118,7 +118,8 @@ from dinkelbach_blocks import (
     dinkelbach_config_metadata,
 )
 
-CHECKPOINT_SCHEMA_VERSION = 39
+CHECKPOINT_SCHEMA_VERSION = 40
+PRE_COMPLETE_ROUTING_REWARD_CHECKPOINT_SCHEMA_VERSION = 39
 PRE_S2G_GROUND_RAYLEIGH_SR_OBSERVATION_CHECKPOINT_SCHEMA_VERSION = 38
 PRE_S2G_MISSION_TRAFFIC_CHECKPOINT_SCHEMA_VERSION = 37
 PRE_COMPLETED_HOP_PROGRESS_REWARD_CHECKPOINT_SCHEMA_VERSION = 36
@@ -1225,7 +1226,7 @@ def _base_metadata(
         ),
         "routing_reward_contract_version": ROUTING_REWARD_CONTRACT_VERSION,
         "routing_reward_formula": (
-            "slot_total_timely_useful_bits_delivered_to_gs / 10000"
+            "slot_total_all_useful_bits_delivered_to_gs / 10000"
         ),
         "routing_reward_bits_per_unit": ROUTING_REWARD_BITS_PER_UNIT,
         "routing_reward_assignment": (
@@ -1615,6 +1616,12 @@ def _validate_checkpoint_schema(metadata):
         raise RuntimeError("checkpoint routing_mode conflicts with formal training configuration")
     schema = metadata.get("checkpoint_schema_version")
     if schema != CHECKPOINT_SCHEMA_VERSION:
+        if schema == PRE_COMPLETE_ROUTING_REWARD_CHECKPOINT_SCHEMA_VERSION:
+            raise RuntimeError(
+                "checkpoint schema v39 contains timely-only routing reward "
+                "weights and replay. The shared timely-plus-late complete "
+                "delivery reward contract is incompatible; retraining is required"
+            )
         if schema == PRE_S2G_GROUND_RAYLEIGH_SR_OBSERVATION_CHECKPOINT_SCHEMA_VERSION:
             raise RuntimeError(
                 "checkpoint schema v38 used a 531-D movement observation without "
@@ -1697,13 +1704,12 @@ def _validate_checkpoint_schema(metadata):
             "stochastic channel, packet-path routing cost, direct system-DVP "
             "Safe-DDQN dual update, canonical nadir contributors, "
             "GS-reachable initial topology, immediate VS/COM constraints, "
-            "permanent GS gateway, capture-weighted timely useful goodput, "
+            "permanent GS gateway, capture-weighted complete useful goodput, "
             "continuous hard-only 400 m UAV 0 gateway projection, "
             "independent inclusive 100 m S2G and unified inclusive 400 m "
             "S2U/U2G/U2U ranges, "
             "619-D SR-aware movement state, 143-D action-wise GS-progress routing "
-            "state and completed-hop "
-            "progress routing reward, "
+            "state and complete-delivery/completed-hop progress routing reward, "
             "15 ms FOV / 10 ms COM QoS deadlines and event-time service, "
             "619-D SR-aware Search/FOV/COM movement state, named-RNG, projected-action "
             "and service-only replay contract, and must be retrained: "

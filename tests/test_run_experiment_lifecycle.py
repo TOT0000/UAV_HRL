@@ -139,7 +139,7 @@ class SimpleRunnerLifecycleIntegrationTest(unittest.TestCase):
             self.assertEqual(row["td3_critic_updates"], 0)
             self.assertAlmostEqual(
                 row["episode_global_routing_reward"] * 10_000.0,
-                row["episode_timely_useful_bits"],
+                row["episode_complete_useful_bits"],
             )
             reassignment_rows = [
                 json.loads(line)

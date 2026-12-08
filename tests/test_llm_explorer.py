@@ -596,6 +596,7 @@ def test_first_gen_method_ids_share_reward_semantics_but_keep_protocol_identity(
     assert c10["role"] == "diagnostic_only_not_subtracted_from_movement_reward"
 
     assert enabled["movement_reward"]["formula"] == disabled["movement_reward"]["formula"]
+    assert "timely plus late complete useful bits" in enabled["routing_reward"]["formula"]
 
     controllers = {}
     prompts = {}
@@ -666,6 +667,8 @@ def test_first_gen_method_ids_share_reward_semantics_but_keep_protocol_identity(
         no_c10_templates[0]
     )
     assert prompts["enabled"]["system_prompt"] != prompts["disabled"]["system_prompt"]
+    assert "Late complete delivery earns routing reward" in prompts["enabled"]["system_prompt"]
+    assert "Late complete delivery earns routing reward" in prompts["disabled"]["system_prompt"]
     assert LLM_EXPLORER_PROMPT_VERSION != LLM_EXPLORER_NO_C10_PROMPT_VERSION
 
 
@@ -1365,6 +1368,8 @@ def test_other_explorer_environment_and_system_prompts_use_unified_contract():
         system_template = controller._templates()[0]
         rendered = controller._render_system_prompt(system_template, environment)
         assert "complete" in rendered.lower()
+        assert "late complete" in rendered.lower()
+        assert "deadline violation" in rendered.lower()
         assert "-P_C10" not in rendered and "- P_C10" not in rendered
 
     shared = environment_constants_and_definitions(**kwargs)

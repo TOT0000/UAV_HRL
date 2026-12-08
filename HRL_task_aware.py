@@ -1380,7 +1380,7 @@ def _run_routing_slot(
     env.current_time = float(current_time) + step_time
     if routing_training_diagnostics is not None:
         routing_training_diagnostics.add_slot(
-            slot_result["total_timely_useful_bits"],
+            slot_result["total_all_useful_bits"],
             slot_result["delivery_routing_reward"],
             slot_result["progress_routing_reward"],
             slot_result["total_routing_reward"],
@@ -1476,8 +1476,8 @@ def _run_routing_slot(
                 )
     selected_links = list(slot_result.get("active_links", []))
     return (
-        # Movement learning uses every complete GS delivery. Routing uses the
-        # shared timely-delivery term; completed-hop progress is diagnostic only.
+        # Movement and routing learning both use every complete GS delivery.
+        # Deadline violations remain an independent Safe-DDQN cost signal.
         _movement_complete_useful_bits(slot_result),
         float(slot_result["total_routing_reward"]),
         len(next_hops),
@@ -5607,7 +5607,7 @@ def train(
             atol=1e-9,
         ):
             raise AssertionError("timely-goodput alias diverged from useful bits")
-        episode_routing_delivery_reward = total_timely_useful_bits / 10_000.0
+        episode_routing_delivery_reward = total_all_useful_bits / 10_000.0
         episode_routing_progress_reward = float(
             packet_engine.routing_progress_reward_total
         )
@@ -5721,10 +5721,10 @@ def train(
                     episode_total_routing_reward=float(
                         episode_routing_reward
                     ),
-                    episode_timely_useful_bits=total_timely_useful_bits,
+                    episode_complete_useful_bits=total_all_useful_bits,
                     reward_bits_conservation_error=float(
                         episode_routing_delivery_reward * 10_000.0
-                        - total_timely_useful_bits
+                        - total_all_useful_bits
                     ),
                 )
             )

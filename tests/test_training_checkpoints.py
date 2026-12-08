@@ -49,6 +49,7 @@ from training_checkpoint import (
     CHECKPOINT_SCHEMA_VERSION,
     FULL_CHECKPOINT_TYPE,
     FULL_RESUME_LOGGING_SCHEMA_VERSION,
+    PRE_COMPLETE_ROUTING_REWARD_CHECKPOINT_SCHEMA_VERSION,
     PRE_S2G_GROUND_RAYLEIGH_SR_OBSERVATION_CHECKPOINT_SCHEMA_VERSION,
     PRE_SHARED_GOODPUT_REWARD_CHECKPOINT_SCHEMA_VERSION,
     PRE_SERVICE_ONLY_CHECKPOINT_SCHEMA_VERSION,
@@ -1443,6 +1444,19 @@ class FullResumeCheckpointTest(unittest.TestCase):
                 }
             )
 
+    def test_schema_39_timely_only_routing_reward_is_rejected(self):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "timely-only routing reward weights and replay.*retraining is required",
+        ):
+            _validate_checkpoint_schema(
+                {
+                    "checkpoint_schema_version": (
+                        PRE_COMPLETE_ROUTING_REWARD_CHECKPOINT_SCHEMA_VERSION
+                    )
+                }
+            )
+
     def test_explicit_relay_schema_29_model_is_rejected_before_network_restore(self):
         td3, ddqn, _joint, _routing = self._components()
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1837,7 +1851,7 @@ class TrainingCliTest(unittest.TestCase):
         )
 
     def test_checkpoint_schema_is_explicit(self):
-        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 39)
+        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 40)
 
 
 if __name__ == "__main__":

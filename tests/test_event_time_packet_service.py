@@ -507,7 +507,15 @@ def test_formal_policy_allows_late_multihop_delivery_and_counts_one_violation():
     assert result["total_timely_useful_bits"] == 0.0
     assert result["total_late_useful_bits"] == pytest.approx(100.0)
     assert result["total_all_useful_bits"] == pytest.approx(100.0)
+    assert result["global_routing_reward"] == pytest.approx(0.01)
+    assert len(result["reward_by_sender"]) == 2
+    assert all(
+        reward == pytest.approx(0.01)
+        for reward in result["reward_by_sender"].values()
+    )
     assert engine.total_violated == 1
+    assert len(result["outcomes"]) == 1
+    assert result["outcomes"][0]["violated"] is True
     assert engine.deadline_drops == 0
     assert engine.packet_metric_summary()["COM"]["violation_packets"] == 1
 
@@ -550,6 +558,7 @@ def test_formal_policy_counts_two_full_wait_slots_before_late_delivery_once():
     assert engine.deadline_drops == 0
     assert result["total_timely_useful_bits"] == 0.0
     assert result["total_late_useful_bits"] == pytest.approx(100.0)
+    assert result["global_routing_reward"] == pytest.approx(0.01)
     assert engine.total_all_useful_bits == pytest.approx(100.0)
 
 
@@ -599,7 +608,7 @@ def test_formal_policy_late_fov_keeps_capture_coverage_weight():
     assert result["fov_late_delivered_raw_bits"] == pytest.approx(100.0)
     assert result["fov_late_useful_bits"] == pytest.approx(25.0)
     assert result["total_all_useful_bits"] == pytest.approx(25.0)
-    assert result["global_routing_reward"] == 0.0
+    assert result["global_routing_reward"] == pytest.approx(0.0025)
     assert result["progress_routing_reward"] == 0.0
 
 

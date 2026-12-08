@@ -28,21 +28,21 @@ LLM_EXPLORER_METHOD_ID = "td3_dinkelbach_llm_explorer"
 LLM_EXPLORER_MODEL = "gpt-4o-mini"
 LLM_EXPLORER_VERSION = "uav-hrl-llm-explorer-firstgen-v7"
 LLM_EXPLORER_PROMPT_VERSION = (
-    "uav-hrl-llm-explorer-prompts-v16-ground-s2g-rayleigh-runtime-policy"
+    "uav-hrl-llm-explorer-prompts-v18-complete-routing-runtime-policy"
 )
 LLM_EXPLORER_NO_C10_METHOD_ID = (
     "td3_dinkelbach_llm_explorer_wo_c10_penalty"
 )
 LLM_EXPLORER_NO_C10_PROMPT_VERSION = (
-    "uav-hrl-llm-explorer-prompts-v17-ground-s2g-rayleigh-runtime-policy"
+    "uav-hrl-llm-explorer-prompts-v19-complete-routing-runtime-policy"
 )
-LLM_EXPLORER_SUMMARY_VERSION = "complete-core-feedback-v4"
+LLM_EXPLORER_SUMMARY_VERSION = "complete-routing-core-feedback-v5"
 LLM_EXPLORER_CASE_VERSION = "deterministic-diverse-cases-v1"
 LLM_EXPLORER_CACHE_VERSION = (
-    "episode-fixed-dual-guidance-cache-v13-ground-s2g-rayleigh-runtime-policy"
+    "episode-fixed-dual-guidance-cache-v15-complete-routing-runtime-policy"
 )
 LLM_EXPLORER_NO_C10_CACHE_VERSION = (
-    "episode-fixed-dual-guidance-cache-v14-ground-s2g-rayleigh-runtime-policy"
+    "episode-fixed-dual-guidance-cache-v16-complete-routing-runtime-policy"
 )
 LLM_EXPLORER_COMPRESSION_VERSION = LLM_EXPLORER_SUMMARY_VERSION
 LLM_EXPLORER_PRESENTATION_VERSION = "firstgen-columns-rows-3dp-ms-v2"
@@ -56,7 +56,7 @@ LLM_EXPLORER_NUMERICAL_STAGE = "numerical_routing_weights_v2"
 LLM_EXPLORER_GUIDANCE_MAX_OUTPUT_TOKENS = 8_000
 LLM_EXPLORER_COMPATIBLE_RESUME_PROTOCOLS = frozenset()
 SHARED_ENVIRONMENT_DEFINITIONS_VERSION = (
-    "uav-hrl-llm-explorer-v5-ground-s2g-rayleigh-runtime-policy"
+    "uav-hrl-llm-explorer-v6-complete-routing-runtime-policy"
 )
 LLM_EXPLORER_WARMUP_TRANSITIONS = 10_000
 LLM_EXPLORER_UPDATE_INTERVAL_EPISODES = 1
@@ -3264,8 +3264,8 @@ def first_gen_routing_summary(
                 )
             ),
             "aggregation_rule": (
-                "timely delivery is counted once per slot; completed-hop and "
-                "cross-slot progress are diagnostics only"
+                "timely plus late complete delivery is counted once per slot; "
+                "completed-hop and cross-slot progress are diagnostics only"
             ),
         },
         "service_semantics": {
@@ -4039,17 +4039,19 @@ def environment_constants_and_definitions(
         ),
         "routing_reward": {
             "formula": (
-                "per sender: slot timely useful bits delivered to GS / 10000"
+                "per sender: slot timely plus late complete useful bits "
+                "delivered to GS / 10000"
             ),
             "unit": "1 reward per decimal 10 kbit",
             "sharing": (
-                "timely delivery is shared by every UAV transition and counted "
-                "once per slot in the episode total; hop progress is diagnostic only"
+                "complete delivery is shared by every UAV transition and counted "
+                "once per slot in the episode total; hop progress is diagnostic "
+                "only; late delivery remains a delay violation"
             ),
             "completion_semantics": (
                 "U2U/U2G completion, cross-slot continuation, and actual 3-D GS "
-                "progress remain recorded but earn no reward. Timely S2G delivery "
-                "still enters the shared delivery term"
+                "progress remain recorded but earn no reward. Timely and late "
+                "complete S2G delivery enter the shared delivery term"
             ),
             "zero_and_bounds": "completed-hop progress reward is fixed at zero",
         },
@@ -4263,8 +4265,8 @@ def environment_constants_and_definitions_first_gen(
             ),
             "movement_energy_j": "all UAVs and all movement controllers, including hover",
             "routing_reward_episode_sum": (
-                "global timely-delivery reward counted once per slot; completed-hop "
-                "progress is retained only as diagnostics"
+                "global timely-plus-late complete-delivery reward counted once "
+                "per slot; completed-hop progress is retained only as diagnostics"
             ),
             "branch_action_counts": "17-entry arrays in action-index order; sender index is WAIT",
             "legal_action_opportunities": "decision-time effective-mask counts, not service counts",

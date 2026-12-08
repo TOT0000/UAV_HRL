@@ -96,9 +96,9 @@ r_move = B_complete,Mbit - lambda_EE*E_move,J - P_C9 - P_COM, where P_COM is mea
 B_complete includes both timely and late but completely delivered useful data and is credited upon complete delivery. lambda_EE has units of Mbit/J. Each penalty follows the supplied definition and is averaged over its applicable service pairs.
 
 Safe-DDQN’s routing-slot reward is:
-r_route = network-wide timely useful GS bits delivered in that slot / 10,000.
+r_route = network-wide timely plus late complete useful GS bits delivered in that slot / 10,000.
 
-This reward is shared by the UAVs’ routing transitions. Late but complete delivery contributes to EE, while timely delivery additionally provides routing reward.
+This reward is shared by the UAVs’ routing transitions. Late complete delivery earns routing reward and still counts as a deadline violation through the separate cost signal.
 
 Greedy routing uses:
 Q_safe = Q_reward - lambda_cost*Q_cost.

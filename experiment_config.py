@@ -354,7 +354,7 @@ CHECKPOINT_EVALUATION_AGGREGATION_SCHEMA_VERSION = (
     "canonical-useful-goodput-service-only-v4"
 )
 ROUTING_REWARD_CONTRACT_VERSION = (
-    "shared-timely-delivery-only-completed-hop-diagnostics-v11"
+    "shared-complete-delivery-only-completed-hop-diagnostics-v12"
 )
 ROUTING_REWARD_BITS_PER_UNIT = 10_000.0
 ROUTING_PROGRESS_REWARD_BETA = 0.0
@@ -1562,7 +1562,7 @@ def comparison_method_configuration(method_spec: MethodSpec, training_config=Non
         ),
         "routing_reward_contract_version": ROUTING_REWARD_CONTRACT_VERSION,
         "routing_reward_formula": (
-            "per_sender_slot_reward = slot_total_timely_useful_bits_"
+            "per_sender_slot_reward = slot_total_all_useful_bits_"
             "delivered_to_gs / 10000"
         ),
         "routing_reward_bits_per_unit": ROUTING_REWARD_BITS_PER_UNIT,
@@ -1571,8 +1571,9 @@ def comparison_method_configuration(method_spec: MethodSpec, training_config=Non
             MAX_3D_COMMUNICATION_DISTANCE_M
         ),
         "routing_reward_assignment": (
-            "same shared timely-delivery reward for every UAV; completed-hop "
-            "and cross-slot progress retained only as diagnostics"
+            "same shared timely-plus-late complete-delivery reward for every "
+            "UAV; completed-hop and cross-slot progress retained only as "
+            "diagnostics; deadline violations remain an independent cost"
         ),
         "routing_reward_position_timing": (
             "actual_3d_completion positions retained for hop diagnostics only"

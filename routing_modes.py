@@ -23,18 +23,19 @@ def routing_mode_metadata(mode):
     if mode == RANGE_PROGRESS_ROUTING_MODE:
         result.update({
             "routing_reward_contract_version":
-                "shared-delivery-plus-sender-completed-hop-gs-progress-v12",
+                "shared-complete-delivery-plus-sender-completed-hop-gs-progress-v13",
             "routing_reward_progress_beta": 1.0,
             "mutual_next_hop_guard_default_enabled": False,
             "routing_reward_formula": (
-                "per_sender_slot_reward = slot_total_timely_useful_bits_"
+                "per_sender_slot_reward = slot_total_all_useful_bits_"
                 "delivered_to_gs / 10000 + sum_over_sender_completed_"
                 "u2u_or_u2g_hops(packet_useful_bits * (sender_completion_"
                 "distance_to_gs - receiver_completion_distance_to_gs) / 400) / 10000"
             ),
             "routing_reward_assignment": (
-                "shared_timely_delivery_reward_plus_sender_local_completed_hop_"
-                "progress; S2U excluded; late completed hops included"
+                "shared_timely_plus_late_complete_delivery_reward_plus_sender_"
+                "local_completed_hop_progress; S2U excluded; late completed "
+                "hops included; deadline violations remain an independent cost"
             ),
             "routing_episode_reward_aggregation": (
                 "sum_shared_delivery_once_per_slot_plus_all_sender_progress"

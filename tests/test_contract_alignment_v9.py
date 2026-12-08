@@ -10,7 +10,7 @@ from Channel_model import (
 )
 from DDQN import DDQN
 from Energy_model import EnergyConsumptionModel
-from Packet_scheduler_v1 import PacketEngine, timely_useful_bits_routing_reward
+from Packet_scheduler_v1 import PacketEngine, complete_useful_bits_routing_reward
 from experiment_config import (
     FORMAL_CHECKPOINT_EPISODE,
     FORMAL_EXPERIMENT_DEFAULTS,
@@ -49,7 +49,7 @@ class FormalContractTest(unittest.TestCase):
         self.assertEqual(FORMAL_CHECKPOINT_EPISODE, 1500)
         self.assertEqual(FORMAL_EXPERIMENT_DEFAULTS["training_episodes_per_seed"], 1500)
         self.assertEqual(checkpoint_episode_schedule(1500, 50), list(range(50, 1501, 50)))
-        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 38)
+        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 40)
 
     def test_all_methods_publish_the_same_physical_contracts(self):
         shared_fields = (
@@ -95,6 +95,14 @@ class FormalContractTest(unittest.TestCase):
         self.assertEqual(
             expected["qos_aggregate_contract_version"],
             QOS_AGGREGATE_CONTRACT_VERSION,
+        )
+        self.assertIn(
+            "slot_total_all_useful_bits",
+            expected["routing_reward_formula"],
+        )
+        self.assertIn(
+            "deadline violations remain an independent cost",
+            expected["routing_reward_assignment"],
         )
         self.assertEqual(
             expected["movement_channel_timing_version"],
@@ -264,9 +272,9 @@ class QoSAndRoutingRewardContractTest(unittest.TestCase):
         self.assertEqual(engine.routing_constraint_counts(), (1, 1))
 
     def test_reward_scale_is_independent_of_local_capacity_delay_and_progress(self):
-        self.assertEqual(timely_useful_bits_routing_reward(0.0), 0.0)
-        self.assertEqual(timely_useful_bits_routing_reward(10_000.0), 1.0)
-        self.assertEqual(timely_useful_bits_routing_reward(250_000.0), 25.0)
+        self.assertEqual(complete_useful_bits_routing_reward(0.0), 0.0)
+        self.assertEqual(complete_useful_bits_routing_reward(10_000.0), 1.0)
+        self.assertEqual(complete_useful_bits_routing_reward(250_000.0), 25.0)
 
     def test_next_hol_preserves_historical_wait_and_clips_at_deadline(self):
         env = _RoutingEnvironment()

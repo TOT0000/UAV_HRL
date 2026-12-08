@@ -36,9 +36,9 @@ from llm_explorer import (
 LLM_EXPLORER_V3_METHOD_ID = "td3_dinkelbach_llm_explorer_v3"
 LLM_EXPLORER_V3_VERSION = "uav-hrl-llm-explorer-v3"
 LLM_EXPLORER_V3_PROMPT_VERSION = (
-    "uav-hrl-llm-explorer-prompts-v9-ground-s2g-rayleigh-runtime-policy"
+    "uav-hrl-llm-explorer-prompts-v10-complete-routing-runtime-policy"
 )
-LLM_EXPLORER_V3_SUMMARY_VERSION = "shared-goodput-event-time-episode-summary-v4"
+LLM_EXPLORER_V3_SUMMARY_VERSION = "complete-goodput-event-time-episode-summary-v5"
 LLM_EXPLORER_V3_CASE_VERSION = "deterministic-diverse-cases-v2"
 LLM_EXPLORER_V3_GUIDANCE_CONTEXT_VERSION = "self-contained-raw-td3-v1"
 LLM_EXPLORER_V3_ANNEAL_END_EPISODE = 600

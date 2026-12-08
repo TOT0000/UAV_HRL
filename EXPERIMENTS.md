@@ -966,8 +966,10 @@ episode-end settlement. Queue capacity, hop limits, and other non-time limits
 remain active. The primary movement goodput, replay reward, Dinkelbach
 numerator, training/evaluation EE, and paper EE plots use all completely
 delivered useful bits (on-time plus late) divided by UAV movement energy.
-Safe-DDQN routing reward uses only shared timely GS delivery; sender-local signed
-GS-distance progress for completed U2U/U2G hops remains diagnostic. Per-episode outputs retain
+Safe-DDQN routing reward uses shared timely-plus-late complete GS delivery;
+late delivery still produces the independent deadline-violation cost, and
+sender-local signed GS-distance progress for completed U2U/U2G hops remains
+diagnostic. Per-episode outputs retain
 `timely_energy_efficiency_mbit_per_j`, `total_timely_useful_bits`,
 `total_late_useful_bits`, and `total_all_useful_bits`; fields containing
 `timely` never include late delivery. FOV useful bits in both classes use the

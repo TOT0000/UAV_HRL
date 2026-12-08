@@ -161,7 +161,7 @@ def test_new_roi_creates_both_fov_and_com_even_while_sr_is_direct():
     )
 
 
-def test_late_s2g_delivery_counts_complete_useful_bits_but_not_timely_reward():
+def test_late_s2g_delivery_counts_complete_useful_bits_and_routing_reward():
     env = _environment()
     sr = _assign_sr_mission(env)
     sr.x, sr.y, sr.z = 80.0, 0.0, 0.0
@@ -182,7 +182,7 @@ def test_late_s2g_delivery_counts_complete_useful_bits_but_not_timely_reward():
     assert engine.packet_outcomes[0]["outcome"] == "late_delivered"
     assert result["total_timely_useful_bits"] == 0.0
     assert result["total_all_useful_bits"] == pytest.approx(256.0)
-    assert result["global_routing_reward"] == 0.0
+    assert result["global_routing_reward"] == pytest.approx(0.0256)
     assert engine.routing_stage_eligible_packet_counts["COM"] == 0
     assert engine.pre_routing_violation_count == 1
 
