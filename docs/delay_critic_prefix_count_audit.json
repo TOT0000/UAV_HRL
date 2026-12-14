@@ -1,0 +1,8 @@
+{
+  "checked_candidates": 240,
+  "prefix_plus_suffix_VN_matches_whole_episode": true,
+  "issues": [],
+  "candidate_episode_N_differs_from_source_N": 113,
+  "source_full_reward_files_read": 12,
+  "scope": "Read-only counts, no rollout or parameter update."
+}

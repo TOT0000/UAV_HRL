@@ -77,6 +77,9 @@ class RoutingTransitionLedger:
             raise KeyError(f"unknown routing transition ID: {transition_id}")
         previous = self.packet_pending.get(packet_id)
         if previous is not None and int(previous["transition_id"]) == transition_id:
+            audit = getattr(self, "routing_cost_audit_collector", None)
+            if audit is not None:
+                audit.observe_duplicate_decision_use(packet_id)
             return False
         if previous is not None:
             self._close_cost_transition(
@@ -93,6 +96,9 @@ class RoutingTransitionLedger:
             "action_mask": self._copy_mask(snapshot["action_mask"]),
         }
         self.episode_decision_count += 1
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_decision_use(packet_id, transition_id)
         return True
 
     def set_reward(self, transition_id, reward):
@@ -109,9 +115,15 @@ class RoutingTransitionLedger:
 
         packet_id = int(packet_id)
         if packet_id in self.terminal_packet_ids:
+            audit = getattr(self, "routing_cost_audit_collector", None)
+            if audit is not None:
+                audit.observe_ledger_terminal(packet_id, violated=violated, attributed=False, duplicate=True)
             return False
         self.terminal_packet_ids.add(packet_id)
         pending = self.packet_pending.pop(packet_id, None)
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_ledger_terminal(packet_id, violated=violated, attributed=pending is not None)
         if pending is None:
             self.episode_terminal_without_decision_count += 1
             return False
@@ -147,6 +159,9 @@ class RoutingTransitionLedger:
             "done": bool(done),
         })
         self.episode_cost_transition_count += 1
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_cost_generated(packet_id=packet_id, transition_id=transition_id, cost=cost, done=done)
 
     def finalize_causality(
         self, states, start_of_slot_hol_by_sender, *, action_masks=None,

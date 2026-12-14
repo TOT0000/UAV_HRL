@@ -1,5 +1,7 @@
 """Movement-agent factory shared by training, evaluation, and smoke runs."""
 
+import os
+
 import numpy as np
 
 from centralized_ddpg import CentralizedDDPG, RandomMovementController
@@ -36,7 +38,20 @@ def create_movement_agent(
     }
     if method_spec.agent == "td3":
         td3 = hyperparameters["td3"]
-        return TD3(
+        agent_class = TD3
+        if os.environ.get("UAV_VERIFY_MARL") == "matd3":
+            # VERIFICATION-ONLY conventional MARL baseline (centralized critic, team reward).
+            from factored_td3 import MATD3
+            agent_class = MATD3
+        elif os.environ.get("UAV_VERIFY_MARL") == "itd3_team":
+            # VERIFICATION-ONLY ablation: per-UAV critic trained on the team reward.
+            from factored_td3 import IndependentTeamTD3
+            agent_class = IndependentTeamTD3
+        elif os.environ.get("UAV_VERIFY_FACTORED") == "1":
+            # VERIFICATION-ONLY factored-critic prototype.
+            from factored_td3 import FactoredTD3
+            agent_class = FactoredTD3
+        return agent_class(
             **common,
             policy_delay=effective["policy_delay"],
             policy_noise=effective["target_policy_noise"],
@@ -44,6 +59,11 @@ def create_movement_agent(
             tau=hyperparameters["tau"],
             actor_lr=hyperparameters["actor_learning_rate"],
             critic_lr=hyperparameters["critic_learning_rate"],
+            critic_action_encoding=effective["movement_critic_action_encoding"],
+            movement_control_variant=getattr(config, "movement_control_variant", "legacy"),
+            movement_antisat_logit_limit=getattr(config, "movement_antisat_logit_limit", 3.0),
+            movement_antisat_beta=getattr(config, "movement_antisat_beta", 0.001),
+            movement_command_seconds=1.0,
         )
     if method_spec.agent == "ddpg":
         return CentralizedDDPG(

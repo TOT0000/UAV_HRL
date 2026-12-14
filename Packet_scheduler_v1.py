@@ -1,5 +1,6 @@
 import heapq
 import math
+import os
 import sys
 from routing_modes import (
     DEFAULT_ROUTING_MODE, RANGE_PROGRESS_ROUTING_MODE, normalize_routing_mode,
@@ -554,6 +555,8 @@ class PacketEngine:
             int(pkt.get("id", -1))
         )
         if performance_record is not None:
+            if hasattr(self, "_performance_slot_deadline_buckets"):
+                self._deadline_slot_index_remove(performance_record)
             old_bucket_id = int(performance_record["deadline_bucket"])
             old_bucket = self._performance_deadline_buckets[old_bucket_id]
             old_bucket["eligible_packets"] -= 1
@@ -577,7 +580,12 @@ class PacketEngine:
             )
             performance_record["deadline_abs"] = deadline_abs
             performance_record["deadline_bucket"] = new_bucket_id
+            if hasattr(self, "_performance_slot_deadline_buckets"):
+                self._deadline_slot_index_insert(performance_record)
         pkt["deadline_abs"] = deadline_abs
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_deadline_changed(pkt)
         if not self._deadline_index_enabled or pkt.get("done", False):
             return
         pool_idx = int(pkt.get("_pool_idx", -1))
@@ -1090,6 +1098,9 @@ class PacketEngine:
         pkt["routing_eligible_time"] = float(eligible_time)
         self._routing_active_idx.add(pool_idx)
         self.routing_stage_eligible_packet_counts[task_type] += 1
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_routing_entry(pkt, eligible_time)
         return True
 
     def enqueue_packet(self, pkt, uav_id, queue_enter_time):
@@ -1105,6 +1116,9 @@ class PacketEngine:
         pkt["queue_enter_time"] = float(queue_enter_time)
         pkt["_queued_uav"] = uav_id
         self.uav_queues[uav_id].append(pkt)
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_enqueue(pkt, "UAV", uav_id, queue_enter_time)
         self.backlog_bits[uav_id] += max(float(pkt.get("rem_bits", 0.0)), 0.0)
         self._mark_queue_topology_changed(uav_id=uav_id)
         observer = self.delay_diagnostic_observer
@@ -1239,16 +1253,28 @@ class PacketEngine:
                 "task_type": task_type,
                 "timely_delivered": False,
             }
+            if getattr(self, "_verify_attrib", False):
+                self._verify_bucket_ids.setdefault(deadline_bucket, []).append(int(pkt["id"]))
+                self._verify_pkt_by_id[int(pkt["id"])] = pkt
             bucket = self._performance_deadline_buckets.setdefault(
                 deadline_bucket, {"eligible_packets": 0, "timely_packets": 0}
             )
             bucket["eligible_packets"] += 1
+            if hasattr(self, "_performance_slot_deadline_buckets"):
+                self._deadline_slot_index_insert(self._performance_deadline_records[int(pkt["id"])])
         self.packet_pool.append(pkt)
         self._active_idx.add(pool_idx)
         self._register_packet_deadline(pkt)
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_packet_created(pkt)
         observer = self.delay_diagnostic_observer
         if observer is not None:
             observer.observe_packet_created(pkt)
+        # VERIFICATION-ONLY (P7): generated useful bits, the denominator of the delivery ratio.
+        self.verify_generated_useful_bits = float(
+            getattr(self, "verify_generated_useful_bits", 0.0)
+        ) + packet_useful_bits_for_routing_progress(pkt)
         self._next_pkt_id += 1
         return pkt
 
@@ -1304,6 +1330,9 @@ class PacketEngine:
         pkt["path"] = [f"SR:{sr_id}"]
         pkt["_queued_sr"] = sr_id
         self.sr_queues[sr_id].append(pkt)
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_enqueue(pkt, "SR", sr_id, generation_time)
         self.s2u_backlog_bits[sr_id] += float(size_bits)
         self._mark_queue_topology_changed(sr_id=sr_id)
         return pkt
@@ -1760,6 +1789,60 @@ class PacketEngine:
             "violated_packets": int(eligible - timely),
         }
 
+    @staticmethod
+    def _deadline_slot_windows(deadline):
+        """Exact membership under the retained quarter-window reference rule.
+
+        Scale-aware tolerance depends on each window's end. Evaluating nearby
+        windows preserves that rule even at a power-of-two tolerance change;
+        a naive ceil(deadline/.25) can disagree within numerical tolerance.
+        """
+        deadline=float(deadline)
+        center=int(math.floor(deadline/ROUTING_SLOT_SECONDS))
+        result=[]
+        for end_index in (center,center+1,center+2):
+            end=end_index*ROUTING_SLOT_SECONDS;start=end-ROUTING_SLOT_SECONDS
+            tolerance=event_time_tolerance_seconds(deadline,end)
+            if deadline>start+tolerance and deadline<=end+tolerance:
+                result.append(end_index)
+        return tuple(result)
+
+    def _deadline_slot_index_insert(self, record):
+        windows=self._deadline_slot_windows(record["deadline_abs"])
+        record["_slot_deadline_windows"]=windows
+        for end_index in windows:
+            bucket=self._performance_slot_deadline_buckets.setdefault(end_index,{"eligible_packets":0,"timely_packets":0})
+            bucket["eligible_packets"]+=1
+            bucket["timely_packets"]+=int(bool(record["timely_delivered"]))
+
+    def _deadline_slot_index_remove(self, record):
+        for end_index in record.pop("_slot_deadline_windows",()):
+            bucket=self._performance_slot_deadline_buckets[end_index]
+            bucket["eligible_packets"]-=1;bucket["timely_packets"]-=int(bool(record["timely_delivered"]))
+            if not bucket["eligible_packets"]:
+                self._performance_slot_deadline_buckets.pop(end_index)
+
+    def enable_deadline_slot_index(self):
+        """Opt in to derived quarter-slot buckets; legacy windows stay unchanged."""
+        if hasattr(self,"_performance_slot_deadline_buckets"):
+            return
+        self._performance_slot_deadline_buckets={}
+        for record in self._performance_deadline_records.values():
+            self._deadline_slot_index_insert(record)
+
+    def deadline_slot_qos_counts(self, start_time_seconds, end_time_seconds):
+        """Exact one-quarter-window counts without an all-packet scan per slot."""
+        start,end=float(start_time_seconds),float(end_time_seconds)
+        if not math.isfinite(start) or not math.isfinite(end) or start<0 or end-start!=ROUTING_SLOT_SECONDS:
+            raise ValueError("indexed QoS query requires one finite nonnegative quarter-second slot")
+        end_index=int(round(end/ROUTING_SLOT_SECONDS))
+        if end_index*ROUTING_SLOT_SECONDS!=end:
+            raise ValueError("indexed QoS query requires exact quarter-second boundaries")
+        self.enable_deadline_slot_index()
+        bucket=self._performance_slot_deadline_buckets.get(end_index,{"eligible_packets":0,"timely_packets":0})
+        eligible,timely=int(bucket["eligible_packets"]),int(bucket["timely_packets"])
+        return {"eligible_packets":eligible,"violated_packets":eligible-timely}
+
     def record_hop_transmission(self, pkt, sender, receiver, bits):
         """Apply partial hop service while keeping the packet at its sender."""
 
@@ -1806,6 +1889,9 @@ class PacketEngine:
         queue.popleft()
         if not queue:
             self.backlog_bits[sender] = 0.0
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_dequeue(pkt)
         self._mark_queue_topology_changed(uav_id=sender)
         pkt["_queued_uav"] = None
         pkt["hops"] = int(pkt.get("hops", 0)) + 1
@@ -3172,16 +3258,23 @@ class PacketEngine:
             record = self._performance_deadline_records.get(int(pkt["id"]))
             if record is None:
                 raise AssertionError("QoS delivery lacks its deadline record")
+            previous_timely=bool(record["timely_delivered"])
             record["timely_delivered"] = bool(timely)
             if timely:
                 bucket = self._performance_deadline_buckets[
                     int(record["deadline_bucket"])
                 ]
                 bucket["timely_packets"] += 1
+            if hasattr(self,"_performance_slot_deadline_buckets"):
+                change=int(bool(timely))-int(previous_timely)
+                for end_index in record["_slot_deadline_windows"]:
+                    self._performance_slot_deadline_buckets[end_index]["timely_packets"]+=change
         pkt["delivered_raw_bits"] = physical_bits
         pkt["delivered_useful_bits"] = useful_bits
         self.total_all_useful_bits += useful_bits
         result["total_all_useful_bits"] += useful_bits
+        if getattr(self, "_verify_attrib", False):
+            self._verify_credit_bits(pkt, useful_bits)
         hop_types = {
             str(hop.get("link_type")) for hop in pkt.get("per_hop", ())
         }
@@ -3631,6 +3724,9 @@ class PacketEngine:
             for sender, mask in dict(effective_masks_by_sender or {}).items()
         }
         stall_context = dict(stall_diagnostic_context or {})
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_slot(env, actions, transition_ids, effective_masks)
         result = self._event_result()
         if bool(collect_first_gen_event_diagnostics):
             result["first_gen_event_diagnostics"] = {
@@ -3767,6 +3863,8 @@ class PacketEngine:
             use_key = (packet_id, transition_id)
             if use_key not in decision_use_keys:
                 decision_use_keys.add(use_key)
+                if audit is not None:
+                    audit.observe_held_packet_use(packet_id, transition_id, event_clock[0])
                 result["packet_decision_uses"].append(
                     {
                         "packet_id": packet_id,
@@ -3795,6 +3893,10 @@ class PacketEngine:
             if locked is not None and int(locked) != receiver:
                 return
             if env.is_routing_link_in_range(sender, receiver):
+                if self._verify_fit_defer(
+                    env, sender, receiver, pkt, event_clock[0], slot_start
+                ):
+                    return
                 uav_links[sender] = receiver
 
         def refresh_sr_link(sr_id, s2u_links, s2g_links):
@@ -3892,6 +3994,10 @@ class PacketEngine:
                     if locked is not None and int(locked) != receiver:
                         continue
                     if not env.is_routing_link_in_range(sender, receiver):
+                        continue
+                    if self._verify_fit_defer(
+                        env, sender, receiver, pkt, event_clock[0], slot_start
+                    ):
                         continue
                     uav_links[sender] = receiver
                 for sr_id in sorted(self.sr_queues):
@@ -4257,6 +4363,8 @@ class PacketEngine:
                 )
                 continue
             duration = next_time - t
+            if audit is not None:
+                audit.observe_interval(t, next_time)
             normal_time_progress = any(
                 candidate > t and candidate == next_time
                 for candidate in (
@@ -4404,7 +4512,21 @@ class PacketEngine:
                     active_key = (int(sr_id), int(receiver), str(link[0]))
                 else:
                     sender, receiver = link
-                    hop_started = pkt.get("hop_receiver") is None
+                    if (
+                        getattr(self, "_verify_lock_min_bits", 0.0) > 0.0
+                        and pkt.get("hop_receiver") is None
+                        and float(pkt.get("hop_bits_sent", 0.0)) <= PACKET_EPS
+                        and bits < self._verify_lock_min_bits
+                        and bits < remaining_before - PACKET_EPS
+                    ):
+                        # Verification C (UAV_VERIFY_LOCK_MIN_BITS): a sub-threshold sliver of service on a
+                        # not-yet-started hop (floating-point residue at a slot boundary) is ignored: no bits
+                        # are credited and the receiver is not locked. A segment that completes the hop is
+                        # never ignored, so packets smaller than the threshold (FOV remainders can be
+                        # < 1 bit) are still delivered.
+                        self._verify_lock_counters["sliver_ignored"] += 1
+                        bits = 0.0
+                    hop_started = pkt.get("hop_receiver") is None and bits > 0.0
                     if float(pkt.get("hop_bits_sent", 0.0)) <= PACKET_EPS:
                         pkt["hop_service_start_time"] = t
                         pkt["hop_queue_delay_s"] = max(
@@ -4881,6 +5003,9 @@ class PacketEngine:
         if current_time is not None:
             pkt["finish_time"] = current_time
         terminal_reason = str(pkt.get("reason", "done"))
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_terminal(pkt, terminal_reason, pkt.get("finish_time", current_time or 0.0))
         self._record_terminal_outcome(pkt, terminal_reason)
         # 2) remove the packet from whichever per-UAV FIFO currently owns it.
         if remove_from_queue:
@@ -5219,6 +5344,8 @@ class PacketEngine:
             max(finish_time - generation_time, 0.0) if delivered_to_gs else None
         )
         pkt["terminal_outcome"] = outcome
+        if getattr(self, "_verify_hop_log_dir", None):
+            self._verify_log_packet(pkt, outcome, task_type, e2e_seconds)
         diagnostics = (
             self._packet_terminal_diagnostics(pkt, delivered_to_gs)
             if self.enable_packet_diagnostic_artifacts
@@ -5280,6 +5407,7 @@ class PacketEngine:
         """Close all packets using the canonical QoS/routing split."""
 
         for pkt in list(self.get_active_packets()):
+            pkt["_verify_terminal_time"] = float(current_time)  # hop-log censoring only
             if bool(pkt.get("qos_eligible", False)):
                 sender = int(pkt.get("current", -1))
                 event = self._mark_deadline_violation(
@@ -5290,7 +5418,10 @@ class PacketEngine:
                 )
             else:
                 self._mark_sr_admission_drop(pkt, float(current_time))
-        return self.packet_metric_summary()
+        summary = self.packet_metric_summary()
+        if getattr(self, "_verify_hop_log_dir", None):
+            self._verify_flush_hop_log()
+        return summary
 
     def packet_metric_summary(self):
         """Return conserved task-specific packet outcomes and GS delay metrics."""
@@ -5568,6 +5699,287 @@ class PacketEngine:
         # 過濾 done
         return [pool[i] for i in sorted(safe_idxs)]
 
+    # ---------------- VERIFICATION-ONLY per-UAV attribution (UAV_VERIFY_FACTORED_ATTRIB=1) ----------------
+    # ---- Verification A/B: stale receiver-lock release and fit-in-slot hop admission ----
+    # A (UAV_VERIFY_LOCK_RELEASE=1): at each 0.25 s routing decision, a HOL packet whose locked receiver is no
+    #   longer an admissible next hop is unlocked; its partial hop bits are discarded and the hop restarts.
+    # B (UAV_VERIFY_FIT_IN_SLOT=1): a new UAV hop starts mid-slot only if the link's remaining capacity in this
+    #   slot can finish it; otherwise the packet waits for the next decision. Both default off.
+    def _verify_lock_counters_flush(self):
+        counters = getattr(self, "_verify_lock_counters", None)
+        if counters and any(counters.values()):
+            print("[verify-lock] " + " ".join(f"{k}={v:.0f}" for k, v in counters.items()), flush=True)
+        detail = getattr(self, "_verify_release_detail", None)
+        if detail:
+            sent = sorted(d[0] for d in detail)
+            age = sorted(d[1] for d in detail)
+            print(f"[verify-lock-detail] n={len(detail)} sent_bits min={sent[0]:.3g} median={sent[len(sent)//2]:.3g} "
+                  f"max={sent[-1]:.3g} n_sent_lt_1bit={sum(s < 1.0 for s in sent)} | seconds since hop start "
+                  f"min={age[0]:.3g} median={age[len(age)//2]:.3g} max={age[-1]:.3g}", flush=True)
+        self._verify_release_detail = []
+        self._verify_lock_counters = {
+            "released_out_of_range": 0, "released_rule_excluded": 0, "released_downstream": 0,
+            "wasted_bits": 0.0, "fit_defers": 0, "sliver_ignored": 0,
+        }
+        self._verify_fit_seen = set()
+
+    def _verify_release_lock(self, uid, pkt, reason):
+        uid = int(uid)
+        sent = max(float(pkt.get("hop_bits_sent", 0.0)), 0.0)
+        start = pkt.get("hop_service_start_time")
+        now = float(getattr(getattr(self, "_verify_env_ref", None), "current_time", float("nan")))
+        self._verify_release_detail.append(
+            (sent, (now - float(start)) if start is not None else float("nan"))
+        )
+        pkt["hop_receiver"] = None
+        pkt["hop_bits_sent"] = 0.0
+        pkt["_hop_service_terms"] = []
+        pkt["rem_bits"] = float(pkt["size_bits"])
+        pkt["hop_service_start_time"] = None
+        self.backlog_bits[uid] = float(self.backlog_bits.get(uid, 0.0)) + sent
+        self._mark_queue_topology_changed(uav_id=uid)
+        self._verify_lock_counters[reason] += 1
+        self._verify_lock_counters["wasted_bits"] += sent
+
+    def verify_release_stale_locks(self, env):
+        """Option A. Call at the slot boundary, before routing masks/states are built."""
+        self._verify_env_ref = env
+        locked = {}
+        for uid in range(self.num_UAV):
+            hol = self.get_hol_packet(uid)
+            if hol is not None and hol.get("hop_receiver") is not None:
+                locked[uid] = hol
+        if not locked:
+            return 0
+        physical = {
+            uid: np.asarray(env.get_routing_action_mask(uid), dtype=bool)
+            for uid in range(self.num_UAV)
+        }
+        saved = {uid: int(pkt["hop_receiver"]) for uid, pkt in locked.items()}
+        for pkt in locked.values():
+            pkt["hop_receiver"] = None
+        try:
+            free_masks = self.get_policy_action_masks(env, physical)
+        finally:
+            for uid, pkt in locked.items():
+                pkt["hop_receiver"] = saved[uid]
+        released = 0
+        # Pass 1: the locked receiver is not admissible even with every lock lifted (range / routing rule).
+        for uid in list(locked):
+            receiver = saved[uid]
+            if not bool(free_masks[uid][receiver]):
+                reason = (
+                    "released_out_of_range"
+                    if not bool(env.is_routing_link_in_range(uid, receiver))
+                    else "released_rule_excluded"
+                )
+                self._verify_release_lock(uid, locked.pop(uid), reason)
+                released += 1
+        # Pass 2: admissible locally, but its onward route is blocked by the remaining locks.
+        for _ in range(self.num_UAV):
+            if not locked:
+                break
+            masks = self.get_policy_action_masks(env, physical)
+            stale = [uid for uid in locked if not bool(masks[uid][saved[uid]])]
+            if not stale:
+                break
+            for uid in stale:
+                self._verify_release_lock(uid, locked.pop(uid), "released_downstream")
+                released += 1
+        return released
+
+    def _verify_bits_until_slot_end(self, env, sender, receiver, now, slot_start):
+        sender, receiver = int(sender), int(receiver)
+        profile = getattr(env, "active_link_capacity_profiles_mbps", {}).get((sender, receiver))
+        if profile is None:
+            link_type = "U2G" if receiver == int(env.GS_ID) else "U2U"
+            path_loss = (
+                float(env.PL_ug_cache[sender])
+                if link_type == "U2G"
+                else float(env.PL_uu_cache[sender, receiver])
+            )
+            n_links = (
+                len(getattr(env, "active_link_capacity_profiles_mbps", {}))
+                + len(getattr(env, "active_s2u_capacity_profiles_mbps", {}))
+                + len(getattr(env, "active_s2g_capacity_profiles_mbps", {}))
+                + 1
+            )
+            gains = env.channel.gain_profile(link_type, sender, receiver)
+            profile, _, _ = env._active_link_capacity_profile(
+                link_type, sender, receiver, path_loss,
+                float(env.B_tot) / n_links, env.uav_tx_power_dbm, gains,
+            )
+        profile = np.asarray(profile, dtype=np.float64)
+        block = float(FADING_BLOCK_SECONDS)
+        k = int(math.floor((float(now) - float(slot_start)) / block + 1e-9))
+        if k >= profile.shape[0]:
+            return 0.0
+        first = profile[k] * 1e6 * max(float(slot_start) + (k + 1) * block - float(now), 0.0)
+        return float(first + np.sum(profile[k + 1:]) * 1e6 * block)
+
+    def _verify_fit_defer(self, env, sender, receiver, pkt, now, slot_start):
+        """Option B. True when a not-yet-started hop cannot finish before this slot ends."""
+        if not getattr(self, "_verify_fit_in_slot", False):
+            return False
+        if pkt.get("hop_receiver") is not None or float(pkt.get("hop_bits_sent", 0.0)) > PACKET_EPS:
+            return False
+        if float(now) <= float(slot_start) + 1e-9:
+            # A packet that does not fit even a whole slot is allowed to start; A handles a stale lock later.
+            return False
+        need = float(pkt.get("rem_bits", pkt.get("size_bits", 0.0)))
+        if self._verify_bits_until_slot_end(env, sender, receiver, now, slot_start) + PACKET_EPS >= need:
+            return False
+        key = (int(pkt["id"]), round(float(slot_start), 6))
+        if key not in self._verify_fit_seen:
+            self._verify_fit_seen.add(key)
+            self._verify_lock_counters["fit_defers"] += 1
+        return True
+
+    def verify_attribution_reset(self):
+        self._verify_lock_counters_flush()
+        if not getattr(self, "_verify_lock_atexit_registered", False):
+            import atexit
+            atexit.register(self._verify_lock_counters_flush)
+            self._verify_lock_atexit_registered = True
+        self._verify_fit_in_slot = os.environ.get("UAV_VERIFY_FIT_IN_SLOT") == "1"
+        self.verify_generated_useful_bits = 0.0
+        self._verify_lock_min_bits = float(os.environ.get("UAV_VERIFY_LOCK_MIN_BITS", "0") or 0.0)
+        self._verify_attrib = os.environ.get("UAV_VERIFY_FACTORED_ATTRIB") == "1"
+        n = int(getattr(self, "num_UAV", 16))
+        self._verify_bits_by_uav = [0.0] * n
+        self._verify_unattributed_bits = 0.0
+        self._verify_bucket_ids = {}
+        self._verify_pkt_by_id = {}
+        self.verify_episode_totals = {"bits_attributed": 0.0, "bits_unattributed": 0.0,
+                                      "viol_attributed": 0, "viol_unattributed": 0,
+                                      "eligible_bits": 0.0, "violated_bits": 0.0}
+        # P6: violation cost weighted by packet size, in packet-equivalent units of 2500 bits
+        self._verify_viol_bits_mode = os.environ.get("UAV_VERIFY_VIOL_BITS") == "1"
+        # Per-hop timing log (UAV_VERIFY_HOP_LOG_DIR): one npz per episode, observational only.
+        self._verify_hop_log_dir = os.environ.get("UAV_VERIFY_HOP_LOG_DIR")
+        self._verify_pkt_rows = []
+        self._verify_hop_rows = []
+
+    _VERIFY_OUTCOME_CODE = {"on_time_delivered": 0, "late_delivered": 1, "expired_dropped": 2, "sr_admission_drop": 3}
+    _VERIFY_LINK_CODE = {"S2U": 0, "U2U": 1, "U2G": 2, "S2G": 3}
+
+    def _verify_log_packet(self, pkt, outcome, task_type, e2e_seconds):
+        index = len(self._verify_pkt_rows)
+        task = 0 if task_type == "FOV" else 1
+        hops = list(pkt.get("per_hop") or [])
+        self._verify_pkt_rows.append((
+            task, self._VERIFY_OUTCOME_CODE.get(outcome, 9), float(pkt.get("size_bits", 0.0)),
+            float("nan") if e2e_seconds is None else float(e2e_seconds), len(hops),
+            1.0 if bool(pkt.get("qos_eligible", False)) else 0.0,
+            # age at episode end for packets never delivered (right-censored delay), else NaN
+            (float(pkt["_verify_terminal_time"]) - float(pkt.get("generation_time", 0.0)))
+            if e2e_seconds is None and "_verify_terminal_time" in pkt else float("nan")))
+        for hop in hops:
+            link = hop.get("link_type")
+            if link is None:
+                try:
+                    link = "U2G" if int(hop.get("to")) == self.num_UAV else "U2U"
+                except (TypeError, ValueError):
+                    link = "other"
+            self._verify_hop_rows.append((
+                index, task, self._VERIFY_LINK_CODE.get(str(link), 4),
+                float(hop.get("queue_s", 0.0)), float(hop.get("tx_s", 0.0)), float(hop.get("actual_tx_s", 0.0))))
+
+    def _verify_flush_hop_log(self):
+        if not self._verify_hop_log_dir:
+            return
+        import numpy as np
+        from pathlib import Path
+        episode = int(getattr(self, "_verify_hop_episode", 0))
+        self._verify_hop_episode = episode + 1
+        out = Path(self._verify_hop_log_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            out / f"hops_ep{episode:03d}.npz",
+            packets=np.asarray(self._verify_pkt_rows, dtype=np.float64).reshape(-1, 7),
+            hops=np.asarray(self._verify_hop_rows, dtype=np.float64).reshape(-1, 6),
+            packet_columns=np.asarray(["task(0=FOV,1=COM)", "outcome(0=on_time,1=late,2=dropped,3=sr_admission)",
+                                       "size_bits", "e2e_s", "n_hops", "qos_eligible", "censored_age_s"]),
+            hop_columns=np.asarray(["packet_index", "task", "link(0=S2U,1=U2U,2=U2G,3=S2G,4=other)",
+                                    "queue_s", "tx_s", "actual_tx_s"]),
+        )
+        self._verify_pkt_rows = []
+        self._verify_hop_rows = []
+
+    def _verify_participants(self, pkt):
+        """UAVs that handled the packet: UAV source, every UAV hop receiver, current UAV holder."""
+        n = int(getattr(self, "num_UAV", 16))
+        ids = []
+        candidates = list(pkt.get("path", ()) or ())
+        if pkt.get("source_kind") == "UAV":
+            candidates.insert(0, pkt.get("source"))
+        candidates.append(pkt.get("current"))
+        for value in candidates:
+            if value is None or isinstance(value, (str, bool)):
+                continue
+            try:
+                as_int = int(value)
+            except (TypeError, ValueError):
+                continue
+            if as_int == value and 0 <= as_int < n and as_int not in ids:
+                ids.append(as_int)
+        return ids
+
+    def _verify_credit_bits(self, pkt, useful_bits):
+        ids = self._verify_participants(pkt)
+        if not ids:
+            self._verify_unattributed_bits += float(useful_bits)
+            return
+        share = float(useful_bits) / len(ids)
+        for uav_id in ids:
+            self._verify_bits_by_uav[uav_id] += share
+
+    def verify_take_interval_attribution(self, deadline_bucket, sr_to_com_uav):
+        """Return and reset per-UAV delivered useful bits since the last call, plus per-UAV
+        shares of QoS violations whose deadline bucket equals `deadline_bucket` (deadline in
+        (t, t+1] for bucket t+1). Violations of SR packets that never reached a UAV are charged
+        to the SR's currently assigned COM UAV when one exists."""
+        n = int(getattr(self, "num_UAV", 16))
+        bits = list(self._verify_bits_by_uav)
+        unattributed_bits = float(self._verify_unattributed_bits)
+        self._verify_bits_by_uav = [0.0] * n
+        self._verify_unattributed_bits = 0.0
+        viol = [0.0] * n
+        unattributed_viol = 0
+        attributed_viol = 0
+        bits_mode = getattr(self, "_verify_viol_bits_mode", False)
+        totals = self.verify_episode_totals
+        for pkt_id in self._verify_bucket_ids.pop(int(deadline_bucket), ()):
+            record = self._performance_deadline_records.get(pkt_id)
+            pkt = self._verify_pkt_by_id.get(pkt_id)
+            if record is not None and pkt is not None:
+                totals["eligible_bits"] += float(pkt.get("size_bits", 0.0))
+            if record is None or pkt is None or bool(record["timely_delivered"]):
+                self._verify_pkt_by_id.pop(pkt_id, None)
+                continue
+            size_bits = float(pkt.get("size_bits", 0.0))
+            totals["violated_bits"] += size_bits
+            weight = size_bits / 2500.0 if bits_mode else 1.0
+            ids = self._verify_participants(pkt)
+            if not ids and pkt.get("source_kind") == "SR":
+                com = sr_to_com_uav.get(int(pkt.get("source", -1)))
+                if com is not None:
+                    ids = [int(com)]
+            if ids:
+                for uav_id in ids:
+                    viol[uav_id] += weight / len(ids)
+                attributed_viol += 1
+            else:
+                unattributed_viol += 1
+            # A violated packet may still be delivered late; keep its reference for bit credit
+            # (bit credit uses the live packet dict, not this index), so only drop the index entry.
+            self._verify_pkt_by_id.pop(pkt_id, None)
+        totals["bits_attributed"] += float(sum(bits))
+        totals["bits_unattributed"] += unattributed_bits
+        totals["viol_attributed"] += attributed_viol
+        totals["viol_unattributed"] += unattributed_viol
+        return bits, viol, unattributed_bits, attributed_viol, unattributed_viol
+
     def reset_packet_state(self):
         # 封包本體
         self.packet_pool = []
@@ -5576,6 +5988,9 @@ class PacketEngine:
         self._routing_active_idx = set()
         self._performance_deadline_records = {}
         self._performance_deadline_buckets = {}
+        self.verify_attribution_reset()
+        if hasattr(self,"_performance_slot_deadline_buckets"):
+            self._performance_slot_deadline_buckets.clear()
         self._reset_deadline_index()
         self._queue_topology_revision += 1
         self._queue_topology_events = [("all", None)]

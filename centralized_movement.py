@@ -1,4 +1,5 @@
 import math
+import os
 
 import numpy as np
 import torch
@@ -12,6 +13,7 @@ from experiment_config import (
     GROUND_ALTITUDE_M,
     GS_GATEWAY_HARD_RADIUS_M,
     GS_GATEWAY_PROJECTION_MODE,
+    MOVEMENT_CONSTRAINT_WEIGHT_C9,
     MOVEMENT_CONSTRAINT_WEIGHT_COM,
     NUM_UAV,
     PERMANENT_GS_GATEWAY_UAV_ID,
@@ -501,14 +503,23 @@ def get_global_movement_state(
 
 
 def movement_mask_from_state(state):
-    active_indices = tuple(TASK_TYPES.index(name) for name in ACTIVE_MOVEMENT_TASK_TYPES)
+    # VERIFICATION-ONLY (P7, UAV_VERIFY_IDLE_AGENT=1): UAVs whose only role is Hovering (no FOV/COM task)
+    # are also policy-controlled; Search UAVs stay with the Search Path Manager and the permanent GS
+    # gateway (UAV 0) stays fixed.
+    idle_agent = os.environ.get("UAV_VERIFY_IDLE_AGENT") == "1"
+    names = tuple(ACTIVE_MOVEMENT_TASK_TYPES) + (("Hovering",) if idle_agent else ())
+    active_indices = tuple(TASK_TYPES.index(name) for name in names)
     if torch.is_tensor(state):
         if state.shape[-1] != MOVEMENT_STATE_DIM:
             raise ValueError(f"movement state must end in {MOVEMENT_STATE_DIM} features")
         local = state[..., : NUM_UAV * LOCAL_MOVEMENT_DIM].reshape(
             *state.shape[:-1], NUM_UAV, LOCAL_MOVEMENT_DIM
         )
-        return local[..., list(active_indices)].amax(dim=-1) > 0.5
+        mask = local[..., list(active_indices)].amax(dim=-1) > 0.5
+        if idle_agent:
+            mask = mask.clone()
+            mask[..., PERMANENT_GS_GATEWAY_UAV_ID] = False
+        return mask
 
     state_array = np.asarray(state)
     if state_array.shape[-1] != MOVEMENT_STATE_DIM:
@@ -516,7 +527,11 @@ def movement_mask_from_state(state):
     local = state_array[..., : NUM_UAV * LOCAL_MOVEMENT_DIM].reshape(
         *state_array.shape[:-1], NUM_UAV, LOCAL_MOVEMENT_DIM
     )
-    return np.max(local[..., list(active_indices)], axis=-1) > 0.5
+    mask = np.max(local[..., list(active_indices)], axis=-1) > 0.5
+    if idle_agent:
+        mask = np.array(mask, dtype=bool, copy=True)
+        mask[..., PERMANENT_GS_GATEWAY_UAV_ID] = False
+    return mask
 
 
 def validate_movement_mask(movement_mask):
@@ -686,6 +701,113 @@ def calculate_movement_potentials(env, c_ref_com, backlog_bits=None):
     return phi_search, 0.0, 0.0
 
 
+_VERIFY_CONN_REFS = {}
+
+
+def verify_connectivity_potential(env, traffic_mask, range_m=400.0, taper_m=60.0):
+    """VERIFICATION-ONLY (P4): per-UAV connectivity potential.
+
+    Graph: UAV i -> UAV j allowed when j is strictly closer (3-D) to the GS and within range_m,
+    UAV i -> GS when within range_m (same direction rule as gs_reachable routing).
+    Edge quality = expected capacity / reference capacity, tapered linearly to 0 over the last
+    taper_m metres before the range cutoff. conn_j = widest-path (max-min) quality to the GS.
+    Phi_i = conn_i (if i holds traffic) + mean over other traffic-holding UAVs j of
+            [conn_j(all UAVs) - conn_j(all UAVs except i)]   (marginal relay contribution).
+    Depends only on the current positions and assignment, so it is a valid shaping potential.
+    """
+    from Channel_model import (
+        U2U_U2G_TX_POWER_DBM,
+        a2g_expected_capacity_mbps,
+        reference_u2g_max_capacity_mbps,
+        reference_u2u_max_capacity_mbps,
+        u2u_capacity_mbps,
+    )
+    from experiment_config import TOTAL_COMMUNICATION_BANDWIDTH_HZ as bandwidth
+
+    if not _VERIFY_CONN_REFS:
+        _VERIFY_CONN_REFS["u2u"] = float(reference_u2u_max_capacity_mbps(bandwidth))
+        _VERIFY_CONN_REFS["u2g"] = float(reference_u2g_max_capacity_mbps(bandwidth))
+    n = int(env.num_UAV)
+    pos = np.asarray([env.uav_dict[i].get_position() for i in range(n)], dtype=np.float64)
+    gs = np.asarray(getattr(env, "GS_pos", GROUND_STATION_POSITION_M), dtype=np.float64)
+    d_gs = np.linalg.norm(pos - gs, axis=1)
+    taper = lambda d: float(np.clip((range_m - d) / taper_m, 0.0, 1.0))
+    w_gs = np.zeros(n)
+    w = np.zeros((n, n))
+    for i in range(n):
+        if d_gs[i] <= range_m:
+            cap = float(a2g_expected_capacity_mbps(tuple(pos[i]), tuple(gs), bandwidth, U2U_U2G_TX_POWER_DBM, True))
+            w_gs[i] = min(1.0, cap / _VERIFY_CONN_REFS["u2g"]) * taper(d_gs[i])
+        for j in range(n):
+            if j == i or not d_gs[j] < d_gs[i]:
+                continue
+            d = float(np.linalg.norm(pos[i] - pos[j]))
+            if d <= range_m:
+                cap = float(u2u_capacity_mbps(tuple(pos[i]), tuple(pos[j]), bandwidth))
+                w[i, j] = min(1.0, cap / _VERIFY_CONN_REFS["u2u"]) * taper(d)
+    order = np.argsort(d_gs, kind="stable")
+
+    def widest(excluded):
+        conn = np.zeros(n)
+        for i in order:
+            if i == excluded:
+                continue
+            best = w_gs[i]
+            for j in order:
+                if not d_gs[j] < d_gs[i]:
+                    break
+                if j == excluded or w[i, j] <= 0.0:
+                    continue
+                best = max(best, min(w[i, j], conn[j]))
+            conn[i] = best
+        return conn
+
+    traffic = np.asarray(traffic_mask, dtype=bool)
+    base = widest(-1)
+    holders = np.flatnonzero(traffic)
+    phi = np.zeros(n)
+    for i in range(n):
+        own = base[i] if traffic[i] else 0.0
+        others = holders[holders != i]
+        relay = float(np.mean(base[others] - widest(i)[others])) if len(others) else 0.0
+        phi[i] = own + relay
+    return phi
+
+
+def verify_connectivity_penalty_share(env, range_m=400.0, free_m=340.0, weight=1.0):
+    """VERIFICATION-ONLY (UAV_VERIFY_CONN_PENALTY=1): direct connectivity penalty, per-UAV share.
+
+    For every traffic-holding UAV i (assigned FOV or COM), D_i is the minimax hop length of its best route to
+    the GS under the gs_reachable rule (each hop strictly closer to the GS, every hop within range_m):
+        D_i = min( d(i,GS) if d(i,GS) <= range_m else inf,
+                   min over j closer to the GS with d(i,j) <= range_m of max(d(i,j), D_j) ).
+    p_i = clip((D_i - free_m) / (range_m - free_m), 0, 1), so p_i = 1 when no route exists.
+    Returned share = weight * p_i / (number of traffic-holding UAVs), matching the C9/COM share convention.
+    Depends only on current positions and the assignment.
+    """
+    n = int(env.num_UAV)
+    pos = np.asarray([env.uav_dict[i].get_position() for i in range(n)], dtype=np.float64)
+    gs = np.asarray(getattr(env, "GS_pos", GROUND_STATION_POSITION_M), dtype=np.float64)
+    d_gs = np.linalg.norm(pos - gs, axis=1)
+    holders = np.array([
+        bool(_tasks_by_type(env, u)["FOV"] or _tasks_by_type(env, u)["COM"]) for u in range(n)
+    ])
+    best = np.full(n, np.inf)
+    for i in np.argsort(d_gs, kind="stable"):
+        value = d_gs[i] if d_gs[i] <= range_m else np.inf
+        for j in range(n):
+            if j == i or not d_gs[j] < d_gs[i] or not np.isfinite(best[j]):
+                continue
+            hop = float(np.linalg.norm(pos[i] - pos[j]))
+            if hop <= range_m:
+                value = min(value, max(hop, best[j]))
+        best[i] = value
+    penalty = np.where(np.isfinite(best), np.clip((best - free_m) / (range_m - free_m), 0.0, 1.0), 1.0)
+    penalty = np.where(holders, penalty, 0.0)
+    count = int(holders.sum())
+    return weight * penalty / max(count, 1)
+
+
 def movement_constraint_penalties(env):
     """Compute post-action C9, C10, and assigned COM range penalties.
 
@@ -701,6 +823,17 @@ def movement_constraint_penalties(env):
     c9_satisfied = c9_violated = 0
     c10_satisfied = c10_violated = 0
     com_in_range = com_out_of_range = 0
+    # VERIFICATION-ONLY: UAV_VERIFY_C9_MODE=utility replaces the C9 proximity
+    # deficit by the sensing-utility deficit 1 - coverage*clip(I,0,1) (0 utility
+    # when sensing is invalid). Default keeps the original C9 exactly.
+    c9_utility_mode = os.environ.get("UAV_VERIFY_C9_MODE") == "utility"
+    # VERIFICATION-ONLY (UAV_VERIFY_FACTORED=1): also return per-UAV FOV sensing
+    # utility and per-UAV COM range penalty for the factored-critic prototype.
+    factored_mode = os.environ.get("UAV_VERIFY_FACTORED") == "1"
+    fov_utility_by_uav = np.zeros(env.num_UAV, dtype=np.float64)
+    com_penalty_by_uav = np.zeros(env.num_UAV, dtype=np.float64)
+    c9_raw_by_uav = np.zeros(env.num_UAV, dtype=np.float64)
+    com_quality_by_uav = np.zeros(env.num_UAV, dtype=np.float64)
 
     for uav_id in range(env.num_UAV):
         grouped = _tasks_by_type(env, uav_id)
@@ -708,7 +841,18 @@ def movement_constraint_penalties(env):
         for task in grouped["FOV"]:
             geometry = fov_task_geometry(env, uav_id, task)
             proximity = float(np.clip(geometry.proximity, 0.0, 1.0))
-            c9_values.append(1.0 - proximity)
+            utility = (
+                fov_sensing_progress(geometry.coverage_ratio, geometry.image_quantity)
+                if bool(geometry.sensing_valid_now)
+                else 0.0
+            )
+            fov_utility_by_uav[uav_id] += utility
+            if c9_utility_mode:
+                c9_values.append(1.0 - utility)
+                c9_raw_by_uav[uav_id] += 1.0 - utility
+            else:
+                c9_values.append(1.0 - proximity)
+                c9_raw_by_uav[uav_id] += 1.0 - proximity
             if geometry.model_range_valid:
                 c9_satisfied += 1
                 edge_distances = vs_c10_edge_distances(
@@ -755,6 +899,9 @@ def movement_constraint_penalties(env):
                 / COM_PENALTY_DISTANCE_SCALE_M
             )
             com_values.append(raw_penalty)
+            com_penalty_by_uav[uav_id] += raw_penalty
+            if factored_mode:
+                com_quality_by_uav[uav_id] += normalized_com_link_quality(env, uav_id, task)
             com_distances_m.append(distance)
             if distance <= S2U_COMMUNICATION_RANGE_M + 1e-9:
                 com_in_range += 1
@@ -798,6 +945,35 @@ def movement_constraint_penalties(env):
         "c10_violated_pair_count": c10_violated,
         "com_in_range_pair_count": com_in_range,
         "com_out_of_range_pair_count": com_out_of_range,
+        **(
+            {
+                "verify_fov_utility_by_uav": fov_utility_by_uav,
+                "verify_com_penalty_by_uav": com_penalty_by_uav,
+                "verify_com_quality_by_uav": com_quality_by_uav,
+                **(
+                    {"verify_conn_potential_by_uav": verify_connectivity_potential(
+                        env,
+                        [bool(_tasks_by_type(env, u)["FOV"] or _tasks_by_type(env, u)["COM"])
+                         for u in range(env.num_UAV)],
+                    )}
+                    if os.environ.get("UAV_VERIFY_PBRS_CONN") == "1"
+                    else {}
+                ),
+                # shares whose sum equals the team mean penalties used by the original reward
+                "verify_penalty_share_by_uav": (
+                    MOVEMENT_CONSTRAINT_WEIGHT_C9 * c9_raw_by_uav / max(len(c9_values), 1)
+                    + MOVEMENT_CONSTRAINT_WEIGHT_COM * com_penalty_by_uav / max(len(com_values), 1)
+                ),
+                # Separate key so UAV_VERIFY_NO_PENALTY (which zeroes the C9/COM shares) does not remove it.
+                **(
+                    {"verify_conn_penalty_share_by_uav": verify_connectivity_penalty_share(env)}
+                    if os.environ.get("UAV_VERIFY_CONN_PENALTY") == "1"
+                    else {}
+                ),
+            }
+            if factored_mode
+            else {}
+        ),
     }
 
 

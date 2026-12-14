@@ -196,12 +196,24 @@ class RandomRoutingController:
 
 
 def create_routing_agent(
-    method_spec, state_dim, action_dim, rng_streams=None, evaluation=False
+    method_spec, state_dim, action_dim, rng_streams=None, evaluation=False,
+    training_config=None,
 ):
     master_seed = getattr(rng_streams, "master_seed", 0)
     if method_spec.routing == "safe_ddqn":
+        extra = {}
+        if getattr(training_config, "delay_constraint_mode", "legacy") == "episode_rate_global":
+            extra = dict(
+                gamma=1.0, delay_constraint_mode="episode_rate_global",
+                episode_rate_K_route=training_config.episode_rate_K_route,
+                episode_rate_count_scale=training_config.episode_rate_count_scale,
+                episode_rate_coefficient_scale=training_config.episode_rate_coefficient_scale,
+                lambda_cost=training_config.episode_rate_initial_lambda,
+                eta_c=training_config.episode_rate_eta_route,
+            )
         return DDQN(
-            state_dim, action_dim, rng_streams=rng_streams, master_seed=master_seed
+            state_dim, action_dim, rng_streams=rng_streams, master_seed=master_seed,
+            **extra,
         )
     if method_spec.routing == "dqn":
         return ControlledDQN(

@@ -1,4 +1,5 @@
 import copy
+import os
 import numpy as np
 import random
 import math
@@ -723,7 +724,16 @@ class Simulator:
                 getattr(self, "assignment_invocations", 0)
             ),
         }
-        self._performance_reassignment_samples.append(dict(row))
+        sample = dict(row)
+        # VERIFICATION-ONLY (P7): generated useful bits of this slice (delivery-ratio denominator).
+        engine = getattr(self, "_verify_packet_engine", None) or getattr(self, "_assignment_packet_engine", None)
+        generated_total = float(getattr(engine, "verify_generated_useful_bits", 0.0)) if engine is not None else 0.0
+        last_total = float(getattr(self, "_verify_gen_last", 0.0))
+        if generated_total < last_total:
+            last_total = 0.0
+        sample["verify_generated_useful_bits"] = generated_total - last_total
+        self._verify_gen_last = generated_total
+        self._performance_reassignment_samples.append(sample)
         interval_history.append(dict(row))
 
     @staticmethod
@@ -919,6 +929,155 @@ class Simulator:
                 task = assigner._snapshot_tasks[int(task_index)]
                 assigned.append((task_type, int(task.target_obj_id)))
         return len(assigned) == len(expected) and set(assigned) == expected
+
+    # ---- VERIFICATION-ONLY (P7) degradation-triggered reassignment ----
+    _VERIFY_P7_SETTLE_S = 30          # no checks within 30 s of any committed assignment
+    _VERIFY_P7_WINDOW_S = 10          # 10 s evaluation windows
+    _VERIFY_P7_RETRY_S = 10.0         # wait after a rejected candidate
+    _VERIFY_P7_DVP_ABS = 0.02         # (a) recent DVP >= 2 x the 1% target
+    _VERIFY_P7_MIN_ELIGIBLE = 100     # (a) needs at least this many eligible packets
+    _VERIFY_P7_DELIVERY_FRACTION = 0.8  # (b) delivery ratio <= 0.8 x post-settle baseline
+    _VERIFY_P7_OUTAGE_S = 3.0         # (c) a COM pair disconnected for >= 3 s
+    _VERIFY_P7_ACCEPT_GAIN = 1.05     # accept when candidate utility >= 1.05 x current
+
+    def _verify_p7_reset(self):
+        counts = getattr(self, "_verify_p7_counts", None)
+        if counts and any(counts.values()):
+            print("[verify-p7] " + " ".join(f"{k}={v}" for k, v in counts.items()), flush=True)
+        self._verify_p7_counts = {
+            "triggered": 0, "reason_dvp": 0, "reason_delivery": 0, "reason_com_outage": 0,
+            "accepted": 0, "accepted_by_utility": 0, "accepted_by_reconnect": 0, "rejected": 0,
+            "baselines_set": 0,
+        }
+        self._verify_p7_baseline = None
+        self._verify_p7_next_try = 0.0
+        self._verify_gen_last = 0.0
+        if not getattr(self, "_verify_p7_atexit_registered", False):
+            import atexit
+            atexit.register(self._verify_p7_reset)
+            self._verify_p7_atexit_registered = True
+
+    def _verify_assignment_utilities(self, candidate):
+        """(candidate total utility, current assignment's utility) on the candidate's utility matrix."""
+        problems = getattr(candidate, "last_round_problems", None) or []
+        if not problems:
+            return 0.0, 0.0
+        utility = np.asarray(problems[0][0], dtype=float)
+        feasible = np.zeros(utility.shape, dtype=bool)
+        for _round_utility, round_feasible in problems:
+            feasible |= np.asarray(round_feasible, dtype=bool)
+        rows = {int(uid): row for row, uid in enumerate(candidate.assignments.keys())}
+        service = [task for task in candidate._snapshot_tasks if task.task_type in {"FOV", "COM"}]
+        cols = {(task.task_type, int(task.target_obj_id)): col for col, task in enumerate(service)}
+        candidate_total = float(sum(
+            float(entry[2]) for entries in candidate.assignments.values() for entry in entries
+        ))
+        current_total = 0.0
+        for uav_id, entries in self.multi_tasks.items():
+            row = rows.get(int(uav_id))
+            if row is None:
+                continue
+            for task in entries:
+                task_type = str(task.get("task_type"))
+                target = task.get("target_obj_id")
+                if task_type not in {"FOV", "COM"} or target is None:
+                    continue
+                col = cols.get((task_type, int(target)))
+                if col is not None and row < utility.shape[0] and col < utility.shape[1] and feasible[row, col]:
+                    current_total += float(utility[row, col])
+        return candidate_total, current_total
+
+    def _verify_p7_try_reassign(self, now, *, packet_engine=None, performance_observation=None):
+        if not hasattr(self, "_verify_p7_counts"):
+            self._verify_p7_reset()
+        now = float(now)
+        samples = list(getattr(self, "_performance_reassignment_samples", []))
+        settle, window = self._VERIFY_P7_SETTLE_S, self._VERIFY_P7_WINDOW_S
+        count = len(samples)
+        if count < settle or now < float(self._verify_p7_next_try) - 1e-9:
+            return False
+        invocation = int(getattr(self, "assignment_invocations", 0))
+        baseline = self._verify_p7_baseline
+        if baseline is not None and baseline[0] != invocation:
+            baseline = self._verify_p7_baseline = None
+        recent = samples[-window:]
+        reasons = []
+        eligible = sum(int(s["deadline_eligible_packets"]) for s in recent)
+        violated = sum(int(s["deadline_violated_packets"]) for s in recent)
+        if eligible >= self._VERIFY_P7_MIN_ELIGIBLE and violated / eligible >= self._VERIFY_P7_DVP_ABS:
+            reasons.append("p7_dvp_high")
+        if baseline is None and count >= settle + window:
+            reference = samples[settle:settle + window]
+            generated = sum(float(s.get("verify_generated_useful_bits", 0.0)) for s in reference)
+            delivered = sum(float(s["delivered_useful_bits"]) for s in reference)
+            if generated > 0.0:
+                baseline = self._verify_p7_baseline = (invocation, delivered / generated)
+                self._verify_p7_counts["baselines_set"] += 1
+        delivery_enabled = os.environ.get("UAV_VERIFY_P7_NO_DELIVERY") != "1"
+        if delivery_enabled and baseline is not None and baseline[1] > 0.0 and count > settle + window:
+            generated = sum(float(s.get("verify_generated_useful_bits", 0.0)) for s in recent)
+            delivered = sum(float(s["delivered_useful_bits"]) for s in recent)
+            if generated > 0.0 and delivered / generated <= self._VERIFY_P7_DELIVERY_FRACTION * baseline[1]:
+                reasons.append("p7_delivery_ratio_drop")
+        outage_pairs = {
+            pair
+            for pair, since in getattr(self, "_com_outage_since_by_pair", {}).items()
+            if now - float(since) >= self._VERIFY_P7_OUTAGE_S - 1e-12
+        }
+        if outage_pairs:
+            reasons.append("p7_com_outage")
+        if not reasons:
+            return False
+        counts = self._verify_p7_counts
+        counts["triggered"] += 1
+        counts["reason_dvp"] += int("p7_dvp_high" in reasons)
+        counts["reason_delivery"] += int("p7_delivery_ratio_drop" in reasons)
+        counts["reason_com_outage"] += int("p7_com_outage" in reasons)
+        candidate = self._build_assignment_candidate(reassignment_trial=True)
+        candidate_utility, current_utility = self._verify_assignment_utilities(candidate)
+        accept_utility = candidate_utility > 0.0 and candidate_utility >= self._VERIFY_P7_ACCEPT_GAIN * current_utility
+        accept_reconnect = False
+        if outage_pairs:
+            current = self._assigned_com_by_sr()
+            candidate_com = self._assigned_com_by_sr(candidate.assignments, candidate._snapshot_tasks)
+            complete = self._candidate_assignment_is_complete(candidate)
+            reconnected = any(
+                candidate_com.get(sr_id) is not None
+                and candidate_com.get(sr_id) != old_uav
+                and self.is_s2u_in_range(sr_id, candidate_com[sr_id])
+                for sr_id, old_uav in outage_pairs
+            )
+            preserved = all(
+                candidate_com.get(sr_id) is not None
+                and self.is_s2u_in_range(sr_id, candidate_com[sr_id])
+                for sr_id, old_uav in current.items()
+                if not self.is_s2g_in_range(sr_id) and self.is_s2u_in_range(sr_id, old_uav)
+            )
+            accept_reconnect = bool(complete and reconnected and preserved)
+        if not (accept_utility or accept_reconnect):
+            self._verify_p7_next_try = now + self._VERIFY_P7_RETRY_S
+            counts["rejected"] += 1
+            return False
+        self._commit_assignment(
+            candidate,
+            trigger={
+                "event": "p7_degradation_reassignment",
+                "time_seconds": now,
+                "reasons": list(reasons),
+                "candidate_utility": float(candidate_utility),
+                "current_utility": float(current_utility),
+                "accepted_by": "utility" if accept_utility else "com_reconnect",
+                "outage_pairs": [list(pair) for pair in sorted(outage_pairs)],
+            },
+            performance_observation=performance_observation,
+            packet_engine=packet_engine,
+            assignment_time_seconds=now,
+        )
+        counts["accepted"] += 1
+        counts["accepted_by_utility" if accept_utility else "accepted_by_reconnect"] += 1
+        self._verify_p7_baseline = None
+        self._verify_p7_next_try = 0.0
+        return True
 
     def _try_sustained_com_reassignment(
         self,
@@ -1791,6 +1950,14 @@ class Simulator:
                 performance_observation=performance_observation,
             )
             assignment_performed = True
+        elif os.environ.get("UAV_VERIFY_P7_TRIGGER") == "1":
+            # VERIFICATION-ONLY (P7): settle-gated degradation trigger with an acceptance test; the
+            # standalone sustained-COM-outage path is replaced by trigger (c) inside it.
+            assignment_performed = self._verify_p7_try_reassign(
+                boundary_time,
+                packet_engine=packet_engine,
+                performance_observation=performance_observation,
+            )
         else:
             assignment_performed = (
                 self._try_sustained_com_reassignment(
@@ -2605,7 +2772,7 @@ class Simulator:
                 f"environment num_GT must be in [{ROI_COUNT_MIN}, {ROI_COUNT_MAX}]"
             )
         self.load_factor = float(self.traffic_primitives["load_factor"])
-        self.need_reassign = True   
+        self.need_reassign = True
         self.assignment_invocations = 0
         self.search_to_hover_conversions = 0
         self.assignment_history = []
@@ -2613,6 +2780,8 @@ class Simulator:
         self._performance_reassignment_samples = []
         self.performance_reassignment_history = []
         self.performance_interval_history = []
+        if os.environ.get("UAV_VERIFY_P7_TRIGGER") == "1":
+            self._verify_p7_reset()
         self._last_full_assignment_time_seconds = None
         self._last_periodic_reassignment_schedule_seconds = None
         self.last_assignment = None

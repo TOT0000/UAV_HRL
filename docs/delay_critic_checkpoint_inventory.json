@@ -1,0 +1,2222 @@
+{
+  "schema": "delay-critic-checkpoint-readonly-audit-v1",
+  "cpu_only": true,
+  "cuda_visible_devices": "-1",
+  "nvml_check": "1",
+  "payload_keys": [
+    "ddqn_optimizers",
+    "ddqn_state",
+    "formal_config",
+    "networks",
+    "replay_metadata",
+    "rng_state",
+    "td3_counters",
+    "td3_hyperparameters",
+    "td3_optimizers",
+    "training_state"
+  ],
+  "training_state_keys": [
+    "channel_lifecycle_state",
+    "completed_episode_index",
+    "current_dinkelbach_lambda",
+    "ddqn_schedule_slot",
+    "delivered_log",
+    "dinkelbach_block_complete_delivered_mbits",
+    "dinkelbach_block_completed_episodes",
+    "dinkelbach_block_index",
+    "dinkelbach_block_inputs_valid",
+    "dinkelbach_block_mobility_energy_joules",
+    "dinkelbach_block_state_schema_version",
+    "dinkelbach_initial_lambda",
+    "dinkelbach_last_update_status",
+    "dinkelbach_update_count",
+    "dinkelbach_update_interval_episodes",
+    "energy_log",
+    "exploration_schedule_version",
+    "fov_ema_state",
+    "full_resume_logging_schema_version",
+    "global_routing_slot",
+    "lambda_after_episode_log",
+    "lambda_cost_after_episode_log",
+    "lambda_cost_used_log",
+    "lambda_used_log",
+    "movement_exploration_decay_episodes",
+    "movement_noise_end",
+    "movement_noise_log",
+    "movement_noise_start",
+    "movement_post_warmup_transition_count",
+    "movement_training_lifecycle",
+    "mu_delay_after_episode_log",
+    "mu_delay_used_log",
+    "named_rng_state",
+    "next_episode_index",
+    "packet_engine_state",
+    "resolved_movement_decay_steps",
+    "resolved_routing_decay_slots",
+    "reward_log",
+    "routing_cost_audit_state",
+    "routing_epsilon_decay_episodes",
+    "routing_epsilon_decay_start_slot",
+    "routing_epsilon_end",
+    "routing_epsilon_log",
+    "routing_epsilon_start",
+    "routing_global_slot_count",
+    "routing_gradient_steps_per_update",
+    "routing_last_optimizer_update_slot",
+    "routing_lifecycle_state",
+    "routing_optimizer_update_count",
+    "routing_optimizer_update_scope",
+    "routing_slots_since_last_update",
+    "routing_target_update_count",
+    "routing_transition_state",
+    "routing_update_interval_slots",
+    "routing_update_phase",
+    "routing_warmup_complete",
+    "routing_warmup_transitions",
+    "sr_route_state",
+    "td3_delay_cost_state",
+    "td3_noise_log",
+    "td3_post_warmup_transition",
+    "total_joint_transitions",
+    "training_history_rows"
+  ],
+  "counters": {
+    "critic_updates": 98001,
+    "actor_updates": 45000,
+    "training_updates": 98001,
+    "target_critic_updates": 49000,
+    "target_actor_updates": 45000
+  },
+  "routing_counters": {
+    "training_updates": 99985,
+    "target_update_count": 99985,
+    "reward_optimizer_update_count": 99985,
+    "reward_target_update_count": 99985,
+    "cost_optimizer_update_count": 99985,
+    "cost_target_update_count": 99985
+  },
+  "optimizers": {
+    "td3_optimizers": {
+      "actor": {
+        "state_entries": 10,
+        "param_groups": [
+          {
+            "lr": 6e-05,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "eps": 1e-08,
+            "weight_decay": 0,
+            "amsgrad": false,
+            "maximize": false,
+            "foreach": null,
+            "capturable": false,
+            "differentiable": false,
+            "fused": null,
+            "decoupled_weight_decay": false
+          }
+        ]
+      },
+      "critic_1": {
+        "state_entries": 10,
+        "param_groups": [
+          {
+            "lr": 0.0002,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "eps": 1e-08,
+            "weight_decay": 0,
+            "amsgrad": false,
+            "maximize": false,
+            "foreach": null,
+            "capturable": false,
+            "differentiable": false,
+            "fused": null,
+            "decoupled_weight_decay": false
+          }
+        ]
+      },
+      "critic_2": {
+        "state_entries": 10,
+        "param_groups": [
+          {
+            "lr": 0.0002,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "eps": 1e-08,
+            "weight_decay": 0,
+            "amsgrad": false,
+            "maximize": false,
+            "foreach": null,
+            "capturable": false,
+            "differentiable": false,
+            "fused": null,
+            "decoupled_weight_decay": false
+          }
+        ]
+      }
+    },
+    "ddqn_optimizers": {
+      "reward": {
+        "state_entries": 6,
+        "param_groups": [
+          {
+            "lr": 0.001,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "eps": 1e-08,
+            "weight_decay": 0,
+            "amsgrad": false,
+            "maximize": false,
+            "foreach": null,
+            "capturable": false,
+            "differentiable": false,
+            "fused": null,
+            "decoupled_weight_decay": false
+          }
+        ]
+      },
+      "cost": {
+        "state_entries": 6,
+        "param_groups": [
+          {
+            "lr": 0.001,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "eps": 1e-08,
+            "weight_decay": 0,
+            "amsgrad": false,
+            "maximize": false,
+            "foreach": null,
+            "capturable": false,
+            "differentiable": false,
+            "fused": null,
+            "decoupled_weight_decay": false
+          }
+        ]
+      }
+    }
+  },
+  "training_scalars": {
+    "next_episode_index": 200,
+    "total_joint_transitions": 100000,
+    "global_routing_slot": 400000,
+    "current_dinkelbach_lambda": 0.0001274764975484882,
+    "dinkelbach_update_count": 4,
+    "full_resume_logging_schema_version": 3
+  },
+  "movement_lifecycle": {
+    "schema_version": 1,
+    "movement_environment_steps": 100000,
+    "critic_updates": 98001,
+    "actor_updates": 45000,
+    "target_critic_updates": 49000,
+    "target_actor_updates": 45000,
+    "behavior_source_counts": {
+      "random": 10000,
+      "actor": 90000
+    },
+    "first_critic_update": {
+      "completed_movement_steps": 2000,
+      "episode": 4,
+      "episode_time_seconds": 500.0
+    },
+    "first_actor_update": {
+      "completed_movement_steps": 10001,
+      "episode": 21,
+      "episode_time_seconds": 1.0
+    },
+    "first_actor_control": {
+      "completed_steps_before_action": 10000,
+      "movement_step": 10001,
+      "episode": 21,
+      "episode_time_seconds": 0.0
+    },
+    "first_actor_control_with_active_uav": {
+      "completed_steps_before_action": 10001,
+      "movement_step": 10002,
+      "episode": 21,
+      "episode_time_seconds": 1.0,
+      "active_uav_count": 10
+    }
+  },
+  "routing_lifecycle": {
+    "routing_optimizer_update_scope": "every_4_routing_slots",
+    "routing_update_interval_slots": 4,
+    "routing_gradient_steps_per_update": 1,
+    "routing_warmup_transitions": 1000,
+    "routing_global_slot_count": 400000,
+    "routing_update_phase": 0,
+    "routing_optimizer_update_count": 99985,
+    "routing_target_update_count": 99985,
+    "routing_slots_since_last_update": 0,
+    "routing_warmup_complete": true,
+    "routing_epsilon_decay_start_slot": 64,
+    "routing_last_optimizer_update_slot": 400000
+  },
+  "global_rng_keys": [
+    "numpy",
+    "python",
+    "torch_cpu",
+    "torch_cuda"
+  ],
+  "global_cuda_rng_state_count": 1,
+  "named_rng_contract": "named-subsystem-streams-v4-independent-random-assignment-trial",
+  "named_numpy_rng_keys": [
+    "channel_large_scale_state",
+    "channel_small_scale_fading",
+    "environment_dynamics",
+    "evaluation_channel_large_scale_state",
+    "evaluation_channel_small_scale_fading",
+    "evaluation_s2g_small_scale_fading",
+    "movement_exploration",
+    "movement_replay_sampling",
+    "random_assignment",
+    "random_assignment_trial",
+    "s2g_small_scale_fading",
+    "safe_ddqn_exploration",
+    "safe_ddqn_replay_sampling"
+  ],
+  "named_torch_rng_keys": [
+    "td3_target_policy_noise|cuda:0"
+  ],
+  "replay_metadata": {
+    "joint": {
+      "ptr": 0,
+      "size": 50000,
+      "max_size": 50000,
+      "n_step": 1,
+      "gamma": 1.0,
+      "total_added": 100000,
+      "n_step_buffer": [],
+      "auxiliary_schema_version": "uav-hrl-joint-replay-aux-v1",
+      "auxiliary_fields": [
+        "current_snapshot_valid",
+        "current_snapshot_time_s",
+        "current_sr_id",
+        "current_sr_object_exists",
+        "current_sr_observable",
+        "current_sr_position_valid",
+        "current_sr_position_m",
+        "current_sr_roi_id",
+        "current_sr_roi_mapping_valid",
+        "current_sr_queue_valid",
+        "current_sr_queue_empty",
+        "current_sr_backlog_bits",
+        "current_sr_packet_count",
+        "current_sr_hol_deadline_valid",
+        "current_sr_hol_remaining_deadline_s",
+        "current_uav_queue_valid",
+        "current_uav_queue_empty",
+        "current_uav_backlog_bits",
+        "current_uav_vs_backlog_bits",
+        "current_uav_com_backlog_bits",
+        "current_uav_vs_packet_count",
+        "current_uav_com_packet_count",
+        "current_uav_hol_type",
+        "current_uav_hol_valid",
+        "current_uav_hol_remaining_deadline_s",
+        "current_uav_vs_min_deadline_valid",
+        "current_uav_vs_min_remaining_deadline_s",
+        "current_uav_com_min_deadline_valid",
+        "current_uav_com_min_remaining_deadline_s",
+        "current_roi_id",
+        "current_roi_object_exists",
+        "current_roi_observable",
+        "current_roi_position_m",
+        "current_task_type",
+        "current_task_target_id",
+        "current_task_pair_valid",
+        "current_task_target_valid",
+        "current_vs_pair_valid",
+        "current_vs_uav_id",
+        "current_vs_roi_id",
+        "current_vs_coverage_ratio",
+        "current_vs_image_quantity",
+        "current_vs_relative_altitude_m",
+        "current_vs_horizontal_distance_m",
+        "current_vs_c9_margin_m",
+        "current_vs_geometry_valid",
+        "current_vs_c10_geometry_valid",
+        "current_vs_d_left_m",
+        "current_vs_d_right_m",
+        "current_vs_c10_margin_m",
+        "current_vs_capture_valid",
+        "current_u2u_link_valid",
+        "current_u2u_distance_m",
+        "current_u2u_in_range",
+        "current_u2u_reference_capacity_mbps",
+        "current_u2g_link_valid",
+        "current_u2g_distance_m",
+        "current_u2g_in_range",
+        "current_u2g_reference_capacity_mbps",
+        "current_s2u_link_valid",
+        "current_s2u_distance_m",
+        "current_s2u_in_range",
+        "current_s2u_reference_capacity_mbps",
+        "next_snapshot_valid",
+        "next_snapshot_time_s",
+        "next_sr_id",
+        "next_sr_object_exists",
+        "next_sr_observable",
+        "next_sr_position_valid",
+        "next_sr_position_m",
+        "next_sr_roi_id",
+        "next_sr_roi_mapping_valid",
+        "next_sr_queue_valid",
+        "next_sr_queue_empty",
+        "next_sr_backlog_bits",
+        "next_sr_packet_count",
+        "next_sr_hol_deadline_valid",
+        "next_sr_hol_remaining_deadline_s",
+        "next_uav_queue_valid",
+        "next_uav_queue_empty",
+        "next_uav_backlog_bits",
+        "next_uav_vs_backlog_bits",
+        "next_uav_com_backlog_bits",
+        "next_uav_vs_packet_count",
+        "next_uav_com_packet_count",
+        "next_uav_hol_type",
+        "next_uav_hol_valid",
+        "next_uav_hol_remaining_deadline_s",
+        "next_uav_vs_min_deadline_valid",
+        "next_uav_vs_min_remaining_deadline_s",
+        "next_uav_com_min_deadline_valid",
+        "next_uav_com_min_remaining_deadline_s",
+        "next_roi_id",
+        "next_roi_object_exists",
+        "next_roi_observable",
+        "next_roi_position_m",
+        "next_task_type",
+        "next_task_target_id",
+        "next_task_pair_valid",
+        "next_task_target_valid",
+        "next_vs_pair_valid",
+        "next_vs_uav_id",
+        "next_vs_roi_id",
+        "next_vs_coverage_ratio",
+        "next_vs_image_quantity",
+        "next_vs_relative_altitude_m",
+        "next_vs_horizontal_distance_m",
+        "next_vs_c9_margin_m",
+        "next_vs_geometry_valid",
+        "next_vs_c10_geometry_valid",
+        "next_vs_d_left_m",
+        "next_vs_d_right_m",
+        "next_vs_c10_margin_m",
+        "next_vs_capture_valid",
+        "next_u2u_link_valid",
+        "next_u2u_distance_m",
+        "next_u2u_in_range",
+        "next_u2u_reference_capacity_mbps",
+        "next_u2g_link_valid",
+        "next_u2g_distance_m",
+        "next_u2g_in_range",
+        "next_u2g_reference_capacity_mbps",
+        "next_s2u_link_valid",
+        "next_s2u_distance_m",
+        "next_s2u_in_range",
+        "next_s2u_reference_capacity_mbps",
+        "auxiliary_valid",
+        "episode_id",
+        "td3_step",
+        "global_transition_id",
+        "scenario_index",
+        "scenario_id_hash",
+        "dinkelbach_lambda"
+      ]
+    },
+    "routing": {
+      "ptr": 0,
+      "size": 200000,
+      "max_size": 200000,
+      "n_step": 1,
+      "gamma": 0.99,
+      "total_added": 6400000,
+      "n_step_buffer": [],
+      "path_cost_ptr": 70800,
+      "path_cost_size": 200000,
+      "path_cost_total_added": 63670800
+    }
+  },
+  "joint_replay_fields": {
+    "state.npy": {
+      "shape": [
+        50000,
+        619
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 14303484,
+      "uncompressed_bytes": 123800128
+    },
+    "action.npy": {
+      "shape": [
+        50000,
+        48
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 3852925,
+      "uncompressed_bytes": 9600128
+    },
+    "next_state.npy": {
+      "shape": [
+        50000,
+        619
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 14302425,
+      "uncompressed_bytes": 123800128
+    },
+    "not_done.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 523,
+      "uncompressed_bytes": 200128
+    },
+    "delivered_mbits.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 162995,
+      "uncompressed_bytes": 200128
+    },
+    "total_mobility_energy.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 165361,
+      "uncompressed_bytes": 200128
+    },
+    "c9_penalty.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 25324,
+      "uncompressed_bytes": 200128
+    },
+    "c10_penalty.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 166690,
+      "uncompressed_bytes": 200128
+    },
+    "com_range_penalty.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 70806,
+      "uncompressed_bytes": 200128
+    },
+    "ratio_objective_reward.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 293,
+      "uncompressed_bytes": 200128
+    },
+    "deadline_eligible_count.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 6506,
+      "uncompressed_bytes": 200128
+    },
+    "deadline_violated_count.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 24332,
+      "uncompressed_bytes": 200128
+    },
+    "current_movement_mask.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 12023,
+      "uncompressed_bytes": 800128
+    },
+    "next_movement_mask.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 11900,
+      "uncompressed_bytes": 800128
+    },
+    "movement_mask_valid.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 147,
+      "uncompressed_bytes": 50128
+    },
+    "current_snapshot_valid.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 147,
+      "uncompressed_bytes": 50128
+    },
+    "current_snapshot_time_s.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 2055,
+      "uncompressed_bytes": 200128
+    },
+    "current_sr_id.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 2990,
+      "uncompressed_bytes": 800128
+    },
+    "current_sr_object_exists.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1573,
+      "uncompressed_bytes": 400128
+    },
+    "current_sr_observable.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1573,
+      "uncompressed_bytes": 400128
+    },
+    "current_sr_position_valid.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1573,
+      "uncompressed_bytes": 400128
+    },
+    "current_sr_position_m.npy": {
+      "shape": [
+        50000,
+        8,
+        3
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 1637655,
+      "uncompressed_bytes": 4800128
+    },
+    "current_sr_roi_id.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 3089,
+      "uncompressed_bytes": 800128
+    },
+    "current_sr_roi_mapping_valid.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1573,
+      "uncompressed_bytes": 400128
+    },
+    "current_sr_queue_valid.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1573,
+      "uncompressed_bytes": 400128
+    },
+    "current_sr_queue_empty.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 7167,
+      "uncompressed_bytes": 400128
+    },
+    "current_sr_backlog_bits.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 118842,
+      "uncompressed_bytes": 1600128
+    },
+    "current_sr_packet_count.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 60606,
+      "uncompressed_bytes": 1600128
+    },
+    "current_sr_hol_deadline_valid.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 6448,
+      "uncompressed_bytes": 400128
+    },
+    "current_sr_hol_remaining_deadline_s.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 66969,
+      "uncompressed_bytes": 1600128
+    },
+    "current_uav_queue_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 875,
+      "uncompressed_bytes": 800128
+    },
+    "current_uav_queue_empty.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 12490,
+      "uncompressed_bytes": 800128
+    },
+    "current_uav_backlog_bits.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 845819,
+      "uncompressed_bytes": 3200128
+    },
+    "current_uav_vs_backlog_bits.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 780841,
+      "uncompressed_bytes": 3200128
+    },
+    "current_uav_com_backlog_bits.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 166050,
+      "uncompressed_bytes": 3200128
+    },
+    "current_uav_vs_packet_count.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 242975,
+      "uncompressed_bytes": 3200128
+    },
+    "current_uav_com_packet_count.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 145240,
+      "uncompressed_bytes": 3200128
+    },
+    "current_uav_hol_type.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|i1",
+      "compressed_bytes": 13125,
+      "uncompressed_bytes": 800128
+    },
+    "current_uav_hol_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 12490,
+      "uncompressed_bytes": 800128
+    },
+    "current_uav_hol_remaining_deadline_s.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 423874,
+      "uncompressed_bytes": 3200128
+    },
+    "current_uav_vs_min_deadline_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 11750,
+      "uncompressed_bytes": 800128
+    },
+    "current_uav_vs_min_remaining_deadline_s.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 389077,
+      "uncompressed_bytes": 3200128
+    },
+    "current_uav_com_min_deadline_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 4822,
+      "uncompressed_bytes": 800128
+    },
+    "current_uav_com_min_remaining_deadline_s.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 234001,
+      "uncompressed_bytes": 3200128
+    },
+    "current_roi_id.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 2995,
+      "uncompressed_bytes": 800128
+    },
+    "current_roi_object_exists.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1540,
+      "uncompressed_bytes": 400128
+    },
+    "current_roi_observable.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1540,
+      "uncompressed_bytes": 400128
+    },
+    "current_roi_position_m.npy": {
+      "shape": [
+        50000,
+        8,
+        3
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 22055,
+      "uncompressed_bytes": 4800128
+    },
+    "current_task_type.npy": {
+      "shape": [
+        50000,
+        16,
+        2
+      ],
+      "descr": "|i1",
+      "compressed_bytes": 23744,
+      "uncompressed_bytes": 1600128
+    },
+    "current_task_target_id.npy": {
+      "shape": [
+        50000,
+        16,
+        2
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 42445,
+      "uncompressed_bytes": 3200128
+    },
+    "current_task_pair_valid.npy": {
+      "shape": [
+        50000,
+        16,
+        2
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 10937,
+      "uncompressed_bytes": 1600128
+    },
+    "current_task_target_valid.npy": {
+      "shape": [
+        50000,
+        16,
+        2
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 19110,
+      "uncompressed_bytes": 1600128
+    },
+    "current_vs_pair_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 11032,
+      "uncompressed_bytes": 800128
+    },
+    "current_vs_uav_id.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 19025,
+      "uncompressed_bytes": 1600128
+    },
+    "current_vs_roi_id.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 20539,
+      "uncompressed_bytes": 1600128
+    },
+    "current_vs_coverage_ratio.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 727515,
+      "uncompressed_bytes": 3200128
+    },
+    "current_vs_image_quantity.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 941404,
+      "uncompressed_bytes": 3200128
+    },
+    "current_vs_relative_altitude_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 488451,
+      "uncompressed_bytes": 3200128
+    },
+    "current_vs_horizontal_distance_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 844266,
+      "uncompressed_bytes": 3200128
+    },
+    "current_vs_c9_margin_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 946842,
+      "uncompressed_bytes": 3200128
+    },
+    "current_vs_geometry_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 12076,
+      "uncompressed_bytes": 800128
+    },
+    "current_vs_c10_geometry_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 12076,
+      "uncompressed_bytes": 800128
+    },
+    "current_vs_d_left_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 906835,
+      "uncompressed_bytes": 3200128
+    },
+    "current_vs_d_right_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 897642,
+      "uncompressed_bytes": 3200128
+    },
+    "current_vs_c10_margin_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 932646,
+      "uncompressed_bytes": 3200128
+    },
+    "current_vs_capture_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 12076,
+      "uncompressed_bytes": 800128
+    },
+    "current_u2u_link_valid.npy": {
+      "shape": [
+        50000,
+        16,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 144975,
+      "uncompressed_bytes": 12800128
+    },
+    "current_u2u_distance_m.npy": {
+      "shape": [
+        50000,
+        16,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 26281799,
+      "uncompressed_bytes": 51200128
+    },
+    "current_u2u_in_range.npy": {
+      "shape": [
+        50000,
+        16,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 197101,
+      "uncompressed_bytes": 12800128
+    },
+    "current_u2u_reference_capacity_mbps.npy": {
+      "shape": [
+        50000,
+        16,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 32321146,
+      "uncompressed_bytes": 51200128
+    },
+    "current_u2g_link_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 875,
+      "uncompressed_bytes": 800128
+    },
+    "current_u2g_distance_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 1768998,
+      "uncompressed_bytes": 3200128
+    },
+    "current_u2g_in_range.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 4384,
+      "uncompressed_bytes": 800128
+    },
+    "current_u2g_reference_capacity_mbps.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 1834412,
+      "uncompressed_bytes": 3200128
+    },
+    "current_s2u_link_valid.npy": {
+      "shape": [
+        50000,
+        8,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 21301,
+      "uncompressed_bytes": 6400128
+    },
+    "current_s2u_distance_m.npy": {
+      "shape": [
+        50000,
+        8,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 13132913,
+      "uncompressed_bytes": 25600128
+    },
+    "current_s2u_in_range.npy": {
+      "shape": [
+        50000,
+        8,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 57169,
+      "uncompressed_bytes": 6400128
+    },
+    "current_s2u_reference_capacity_mbps.npy": {
+      "shape": [
+        50000,
+        8,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 12757232,
+      "uncompressed_bytes": 25600128
+    },
+    "next_snapshot_valid.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 147,
+      "uncompressed_bytes": 50128
+    },
+    "next_snapshot_time_s.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 2055,
+      "uncompressed_bytes": 200128
+    },
+    "next_sr_id.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 2850,
+      "uncompressed_bytes": 800128
+    },
+    "next_sr_object_exists.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1455,
+      "uncompressed_bytes": 400128
+    },
+    "next_sr_observable.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1455,
+      "uncompressed_bytes": 400128
+    },
+    "next_sr_position_valid.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1455,
+      "uncompressed_bytes": 400128
+    },
+    "next_sr_position_m.npy": {
+      "shape": [
+        50000,
+        8,
+        3
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 1637761,
+      "uncompressed_bytes": 4800128
+    },
+    "next_sr_roi_id.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 2989,
+      "uncompressed_bytes": 800128
+    },
+    "next_sr_roi_mapping_valid.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1455,
+      "uncompressed_bytes": 400128
+    },
+    "next_sr_queue_valid.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1455,
+      "uncompressed_bytes": 400128
+    },
+    "next_sr_queue_empty.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 7152,
+      "uncompressed_bytes": 400128
+    },
+    "next_sr_backlog_bits.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 118955,
+      "uncompressed_bytes": 1600128
+    },
+    "next_sr_packet_count.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 60708,
+      "uncompressed_bytes": 1600128
+    },
+    "next_sr_hol_deadline_valid.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 6479,
+      "uncompressed_bytes": 400128
+    },
+    "next_sr_hol_remaining_deadline_s.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 67077,
+      "uncompressed_bytes": 1600128
+    },
+    "next_uav_queue_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 875,
+      "uncompressed_bytes": 800128
+    },
+    "next_uav_queue_empty.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 12679,
+      "uncompressed_bytes": 800128
+    },
+    "next_uav_backlog_bits.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 847461,
+      "uncompressed_bytes": 3200128
+    },
+    "next_uav_vs_backlog_bits.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 782032,
+      "uncompressed_bytes": 3200128
+    },
+    "next_uav_com_backlog_bits.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 166874,
+      "uncompressed_bytes": 3200128
+    },
+    "next_uav_vs_packet_count.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 243796,
+      "uncompressed_bytes": 3200128
+    },
+    "next_uav_com_packet_count.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 145903,
+      "uncompressed_bytes": 3200128
+    },
+    "next_uav_hol_type.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|i1",
+      "compressed_bytes": 13341,
+      "uncompressed_bytes": 800128
+    },
+    "next_uav_hol_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 12679,
+      "uncompressed_bytes": 800128
+    },
+    "next_uav_hol_remaining_deadline_s.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 425463,
+      "uncompressed_bytes": 3200128
+    },
+    "next_uav_vs_min_deadline_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 11937,
+      "uncompressed_bytes": 800128
+    },
+    "next_uav_vs_min_remaining_deadline_s.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 390551,
+      "uncompressed_bytes": 3200128
+    },
+    "next_uav_com_min_deadline_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 4825,
+      "uncompressed_bytes": 800128
+    },
+    "next_uav_com_min_remaining_deadline_s.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 235172,
+      "uncompressed_bytes": 3200128
+    },
+    "next_roi_id.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 2838,
+      "uncompressed_bytes": 800128
+    },
+    "next_roi_object_exists.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1390,
+      "uncompressed_bytes": 400128
+    },
+    "next_roi_observable.npy": {
+      "shape": [
+        50000,
+        8
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 1390,
+      "uncompressed_bytes": 400128
+    },
+    "next_roi_position_m.npy": {
+      "shape": [
+        50000,
+        8,
+        3
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 21999,
+      "uncompressed_bytes": 4800128
+    },
+    "next_task_type.npy": {
+      "shape": [
+        50000,
+        16,
+        2
+      ],
+      "descr": "|i1",
+      "compressed_bytes": 23707,
+      "uncompressed_bytes": 1600128
+    },
+    "next_task_target_id.npy": {
+      "shape": [
+        50000,
+        16,
+        2
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 42279,
+      "uncompressed_bytes": 3200128
+    },
+    "next_task_pair_valid.npy": {
+      "shape": [
+        50000,
+        16,
+        2
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 10894,
+      "uncompressed_bytes": 1600128
+    },
+    "next_task_target_valid.npy": {
+      "shape": [
+        50000,
+        16,
+        2
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 18966,
+      "uncompressed_bytes": 1600128
+    },
+    "next_vs_pair_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 10926,
+      "uncompressed_bytes": 800128
+    },
+    "next_vs_uav_id.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 18903,
+      "uncompressed_bytes": 1600128
+    },
+    "next_vs_roi_id.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 20413,
+      "uncompressed_bytes": 1600128
+    },
+    "next_vs_coverage_ratio.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 728491,
+      "uncompressed_bytes": 3200128
+    },
+    "next_vs_image_quantity.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 942848,
+      "uncompressed_bytes": 3200128
+    },
+    "next_vs_relative_altitude_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 488834,
+      "uncompressed_bytes": 3200128
+    },
+    "next_vs_horizontal_distance_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 845737,
+      "uncompressed_bytes": 3200128
+    },
+    "next_vs_c9_margin_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 948266,
+      "uncompressed_bytes": 3200128
+    },
+    "next_vs_geometry_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 11982,
+      "uncompressed_bytes": 800128
+    },
+    "next_vs_c10_geometry_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 11982,
+      "uncompressed_bytes": 800128
+    },
+    "next_vs_d_left_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 908261,
+      "uncompressed_bytes": 3200128
+    },
+    "next_vs_d_right_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 898963,
+      "uncompressed_bytes": 3200128
+    },
+    "next_vs_c10_margin_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 934125,
+      "uncompressed_bytes": 3200128
+    },
+    "next_vs_capture_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 11982,
+      "uncompressed_bytes": 800128
+    },
+    "next_u2u_link_valid.npy": {
+      "shape": [
+        50000,
+        16,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 144975,
+      "uncompressed_bytes": 12800128
+    },
+    "next_u2u_distance_m.npy": {
+      "shape": [
+        50000,
+        16,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 26316400,
+      "uncompressed_bytes": 51200128
+    },
+    "next_u2u_in_range.npy": {
+      "shape": [
+        50000,
+        16,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 197216,
+      "uncompressed_bytes": 12800128
+    },
+    "next_u2u_reference_capacity_mbps.npy": {
+      "shape": [
+        50000,
+        16,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 32285793,
+      "uncompressed_bytes": 51200128
+    },
+    "next_u2g_link_valid.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 875,
+      "uncompressed_bytes": 800128
+    },
+    "next_u2g_distance_m.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 1765609,
+      "uncompressed_bytes": 3200128
+    },
+    "next_u2g_in_range.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 4382,
+      "uncompressed_bytes": 800128
+    },
+    "next_u2g_reference_capacity_mbps.npy": {
+      "shape": [
+        50000,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 1830929,
+      "uncompressed_bytes": 3200128
+    },
+    "next_s2u_link_valid.npy": {
+      "shape": [
+        50000,
+        8,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 21227,
+      "uncompressed_bytes": 6400128
+    },
+    "next_s2u_distance_m.npy": {
+      "shape": [
+        50000,
+        8,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 13146480,
+      "uncompressed_bytes": 25600128
+    },
+    "next_s2u_in_range.npy": {
+      "shape": [
+        50000,
+        8,
+        16
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 57202,
+      "uncompressed_bytes": 6400128
+    },
+    "next_s2u_reference_capacity_mbps.npy": {
+      "shape": [
+        50000,
+        8,
+        16
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 12771486,
+      "uncompressed_bytes": 25600128
+    },
+    "auxiliary_valid.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 147,
+      "uncompressed_bytes": 50128
+    },
+    "episode_id.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 523,
+      "uncompressed_bytes": 200128
+    },
+    "td3_step.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 2107,
+      "uncompressed_bytes": 200128
+    },
+    "global_transition_id.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<i8",
+      "compressed_bytes": 75804,
+      "uncompressed_bytes": 400128
+    },
+    "scenario_index.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<i4",
+      "compressed_bytes": 523,
+      "uncompressed_bytes": 200128
+    },
+    "scenario_id_hash.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<i8",
+      "compressed_bytes": 1754,
+      "uncompressed_bytes": 400128
+    },
+    "dinkelbach_lambda.npy": {
+      "shape": [
+        50000,
+        1
+      ],
+      "descr": "<f8",
+      "compressed_bytes": 713,
+      "uncompressed_bytes": 400128
+    }
+  },
+  "routing_replay_fields": {
+    "state.npy": {
+      "shape": [
+        200000,
+        143
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 14581309,
+      "uncompressed_bytes": 114400128
+    },
+    "action.npy": {
+      "shape": [
+        200000
+      ],
+      "descr": "<i8",
+      "compressed_bytes": 85517,
+      "uncompressed_bytes": 1600128
+    },
+    "action_mask.npy": {
+      "shape": [
+        200000,
+        17
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 58681,
+      "uncompressed_bytes": 3400128
+    },
+    "next_state.npy": {
+      "shape": [
+        200000,
+        143
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 14572381,
+      "uncompressed_bytes": 114400128
+    },
+    "next_action_mask.npy": {
+      "shape": [
+        200000,
+        17
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 58683,
+      "uncompressed_bytes": 3400128
+    },
+    "reward.npy": {
+      "shape": [
+        200000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 47641,
+      "uncompressed_bytes": 800128
+    },
+    "cost.npy": {
+      "shape": [
+        200000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 874,
+      "uncompressed_bytes": 800128
+    },
+    "not_done.npy": {
+      "shape": [
+        200000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 918,
+      "uncompressed_bytes": 800128
+    },
+    "tag_gt.npy": {
+      "shape": [
+        200000,
+        1
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 501,
+      "uncompressed_bytes": 400128
+    },
+    "transition_id.npy": {
+      "shape": [
+        200000
+      ],
+      "descr": "<i8",
+      "compressed_bytes": 302865,
+      "uncompressed_bytes": 1600128
+    },
+    "cost_next_state.npy": {
+      "shape": [
+        200000,
+        143
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 111292,
+      "uncompressed_bytes": 114400128
+    },
+    "cost_not_done.npy": {
+      "shape": [
+        200000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 874,
+      "uncompressed_bytes": 800128
+    },
+    "cost_ready.npy": {
+      "shape": [
+        200000,
+        1
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 291,
+      "uncompressed_bytes": 200128
+    },
+    "path_cost_state.npy": {
+      "shape": [
+        200000,
+        143
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 3201563,
+      "uncompressed_bytes": 114400128
+    },
+    "path_cost_action.npy": {
+      "shape": [
+        200000
+      ],
+      "descr": "<i8",
+      "compressed_bytes": 54480,
+      "uncompressed_bytes": 1600128
+    },
+    "path_cost_action_mask.npy": {
+      "shape": [
+        200000,
+        17
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 108741,
+      "uncompressed_bytes": 3400128
+    },
+    "path_cost_next_state.npy": {
+      "shape": [
+        200000,
+        143
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 2633573,
+      "uncompressed_bytes": 114400128
+    },
+    "path_cost_next_action_mask.npy": {
+      "shape": [
+        200000,
+        17
+      ],
+      "descr": "|b1",
+      "compressed_bytes": 94823,
+      "uncompressed_bytes": 3400128
+    },
+    "path_cost_value.npy": {
+      "shape": [
+        200000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 989,
+      "uncompressed_bytes": 800128
+    },
+    "path_cost_not_done.npy": {
+      "shape": [
+        200000,
+        1
+      ],
+      "descr": "<f4",
+      "compressed_bytes": 5504,
+      "uncompressed_bytes": 800128
+    },
+    "path_cost_tag_gt.npy": {
+      "shape": [
+        200000,
+        1
+      ],
+      "descr": "<i2",
+      "compressed_bytes": 490,
+      "uncompressed_bytes": 400128
+    },
+    "path_cost_transition_id.npy": {
+      "shape": [
+        200000
+      ],
+      "descr": "<i8",
+      "compressed_bytes": 86579,
+      "uncompressed_bytes": 1600128
+    },
+    "path_cost_packet_id.npy": {
+      "shape": [
+        200000
+      ],
+      "descr": "<i8",
+      "compressed_bytes": 210904,
+      "uncompressed_bytes": 1600128
+    }
+  },
+  "network_tensor_count": 84,
+  "network_tensors_equal_model_only": true,
+  "source_sha256_before": {
+    "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\full\\ep_0200\\joint_replay.npz": "c82fd8c01b68beab4943596e805083e48d420a00d9d08a2a7496957c25b2e767",
+    "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\full\\ep_0200\\metadata.json": "2ccd81f96d5ab380831272ba9bf26d00d5c07b48dca276174cca3840913635d5",
+    "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\full\\ep_0200\\routing_replay.npz": "cf3bea31a6787b4294044e5d5674f7e52f486e540e3b3b2c56f3b034a027e225",
+    "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\full\\ep_0200\\training_state.pt": "13c9c730929b8720e63f32fc39678e23ef1e1379ffe0908ce943e6aeabc26ff5",
+    "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\models\\ep_0200\\models.pt": "a510d75086e89f876006f8ad1522ea8330babe7ba51f5b13a44a5fffd322e955"
+  },
+  "source_sha256_after": {
+    "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\full\\ep_0200\\joint_replay.npz": "c82fd8c01b68beab4943596e805083e48d420a00d9d08a2a7496957c25b2e767",
+    "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\full\\ep_0200\\metadata.json": "2ccd81f96d5ab380831272ba9bf26d00d5c07b48dca276174cca3840913635d5",
+    "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\full\\ep_0200\\routing_replay.npz": "cf3bea31a6787b4294044e5d5674f7e52f486e540e3b3b2c56f3b034a027e225",
+    "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\full\\ep_0200\\training_state.pt": "13c9c730929b8720e63f32fc39678e23ef1e1379ffe0908ce943e6aeabc26ff5",
+    "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\models\\ep_0200\\models.pt": "a510d75086e89f876006f8ad1522ea8330babe7ba51f5b13a44a5fffd322e955"
+  },
+  "loader_invoked": false,
+  "model_constructed": false,
+  "optimizer_constructed": false,
+  "training_update_performed": false,
+  "rng_restored": false,
+  "read_scope": "Trusted local checkpoint deserialized CPU-only for metadata inspection; no checkpoint or original run was written.",
+  "source_files_unchanged": true,
+  "model_only": {
+    "A": {
+      "payload_keys": [
+        "ddqn",
+        "td3"
+      ],
+      "critic_l1_shape": [
+        256,
+        667
+      ],
+      "actor_l1_shape": [
+        256,
+        619
+      ],
+      "sha_unchanged": true
+    },
+    "D": {
+      "payload_keys": [
+        "ddqn",
+        "td3"
+      ],
+      "critic_l1_shape": [
+        256,
+        683
+      ],
+      "actor_l1_shape": [
+        256,
+        619
+      ],
+      "sha_unchanged": true
+    }
+  },
+  "historical_parameter_schedule": {
+    "A": {
+      "source_file": "C:\\Users\\admin\\Desktop\\112503003\\results\\periodic_20s\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T142204737628Z-8fcc0686\\checkpoints\\full\\ep_0350\\training_state.pt",
+      "source_bytes": 61299410,
+      "source_sha256": "52b550ca1169f748784efae54cca7f3fe8fe8e7e906217014b513cf43d401576",
+      "source_sha_unchanged": true,
+      "saved_log_length": 350,
+      "episodes_201_to_220_mu_used": [
+        1.1808802884470488,
+        1.1808356541879679,
+        1.1991682148707532,
+        1.209194407080707,
+        1.2188141483773787,
+        1.2163597480125816,
+        1.2232515478391641,
+        1.2375723472144997,
+        1.2439828490098053,
+        1.2476483572966761,
+        1.2548992702861528,
+        1.2554582429083478,
+        1.264628376500545,
+        1.2647212184372616,
+        1.2675587912318929,
+        1.2764514201929151,
+        1.2739969078202804,
+        1.2903465398336293,
+        1.2959670980373268,
+        1.3009212047247887
+      ],
+      "episodes_201_to_220_mu_after": [
+        1.1808356541879679,
+        1.1991682148707532,
+        1.209194407080707,
+        1.2188141483773787,
+        1.2163597480125816,
+        1.2232515478391641,
+        1.2375723472144997,
+        1.2439828490098053,
+        1.2476483572966761,
+        1.2548992702861528,
+        1.2554582429083478,
+        1.264628376500545,
+        1.2647212184372616,
+        1.2675587912318929,
+        1.2764514201929151,
+        1.2739969078202804,
+        1.2903465398336293,
+        1.2959670980373268,
+        1.3009212047247887,
+        1.3005612327547686
+      ],
+      "episodes_201_to_220_lambda_used": [
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022,
+        0.00012640863909264022
+      ],
+      "note": "Historical label schedule only. Later checkpoint is not substituted for an ep200 starting optimizer/replay/RNG."
+    },
+    "D": {
+      "source_file": "C:\\Users\\admin\\Desktop\\112503003\\results\\movement_ablation\\D\\td3_dinkelbach\\run-seed20260817-7fbf264-20261208T170740947765Z-5b00ff7a\\checkpoints\\full\\ep_0250\\training_state.pt",
+      "source_bytes": 142547986,
+      "source_sha256": "2b90ed7bf0b12f6d96bcb3f1d0280085389d71751cdd3a2964c73a66a33ba467",
+      "source_sha_unchanged": true,
+      "saved_log_length": 250,
+      "episodes_201_to_220_mu_used": [
+        1.9830272594107785,
+        2.001488156512542,
+        2.0212383324610648,
+        2.022873801149975,
+        2.0371749261592265,
+        2.0367183360480503,
+        2.0563365720053093,
+        2.065972500258619,
+        2.068675420373254,
+        2.079692696936435,
+        2.0988733831669055,
+        2.1072546748533143,
+        2.1177731496414793,
+        2.117251445739511,
+        2.1431438097436404,
+        2.156201503572233,
+        2.1794964407421475,
+        2.1835612817732333,
+        2.1834137528821587,
+        2.1926352054902694
+      ],
+      "episodes_201_to_220_mu_after": [
+        2.001488156512542,
+        2.0212383324610648,
+        2.022873801149975,
+        2.0371749261592265,
+        2.0367183360480503,
+        2.0563365720053093,
+        2.065972500258619,
+        2.068675420373254,
+        2.079692696936435,
+        2.0988733831669055,
+        2.1072546748533143,
+        2.1177731496414793,
+        2.117251445739511,
+        2.1431438097436404,
+        2.156201503572233,
+        2.1794964407421475,
+        2.1835612817732333,
+        2.1834137528821587,
+        2.1926352054902694,
+        2.1963858163787457
+      ],
+      "episodes_201_to_220_lambda_used": [
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882,
+        0.0001274764975484882
+      ],
+      "note": "Historical label schedule only. Later checkpoint is not substituted for an ep200 starting optimizer/replay/RNG."
+    }
+  }
+}

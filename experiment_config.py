@@ -6,11 +6,14 @@ from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
+import os
 from types import MappingProxyType
 from routing_modes import routing_mode_metadata
 
 from movement_feature_schema import movement_state_dimension
 from experiment_defaults import DEFAULT_SR_SPEED_MPS
+from movement_ablation import movement_training_contract_metadata, resolve_movement_training_timing
+from movement_control import movement_control_metadata
 
 from visual_sensing import (
     SEARCH_DETECTION_OVERLAP_THRESHOLD,
@@ -288,9 +291,10 @@ FOV_COVERAGE_SOURCE = (
     "visual_sensing.vs_geometry circle-ROI/oblique-polygon "
     "intersection ratio [0,1]"
 )
-SAFE_DDQN_QOS_TARGET_PROBABILITY = 0.05
+# VERIFICATION-ONLY (P7): routing dual target / step overrides (defaults = formal values).
+SAFE_DDQN_QOS_TARGET_PROBABILITY = float(os.environ.get("UAV_VERIFY_ROUTE_TARGET", "0.05"))
 SAFE_DDQN_INITIAL_LAMBDA_COST = 0.0
-SAFE_DDQN_ETA_C = 0.05
+SAFE_DDQN_ETA_C = float(os.environ.get("UAV_VERIFY_ROUTE_ETA", "0.05"))
 SAFE_DDQN_LAMBDA_UPDATE_SCOPE = "episode_end"
 SAFE_DDQN_LAMBDA_UPDATE_MODE = "direct_episode_system_dvp"
 SAFE_DDQN_EVALUATION_LAMBDA_MODE = "checkpoint_frozen"
@@ -311,10 +315,13 @@ MOVEMENT_WARMUP_TRANSITIONS = 10_000
 MOVEMENT_REPLAY_CAPACITY = 50_000
 TD3_TARGET_POLICY_NOISE = 0.10
 TD3_TARGET_NOISE_CLIP = 0.25
-EXPLORATION_SCHEDULE_VERSION = "linear_v2_1000ep"
+# VERIFICATION-ONLY: UAV_VERIFY_EXPLORATION_DECAY_EPISODES shortens both linear exploration horizons
+# (movement noise and routing epsilon); default 1000 = formal schedule.
+_VERIFY_EXPLORATION_DECAY = int(os.environ.get("UAV_VERIFY_EXPLORATION_DECAY_EPISODES", "1000"))
+EXPLORATION_SCHEDULE_VERSION = f"linear_v2_{_VERIFY_EXPLORATION_DECAY}ep"
 EXPLORATION_SCHEDULE_TYPE = "linear"
-MOVEMENT_EXPLORATION_DECAY_EPISODES = 1000
-ROUTING_EPSILON_DECAY_EPISODES = 1000
+MOVEMENT_EXPLORATION_DECAY_EPISODES = _VERIFY_EXPLORATION_DECAY
+ROUTING_EPSILON_DECAY_EPISODES = _VERIFY_EXPLORATION_DECAY
 ROUTING_EPSILON_START = 1.0
 ROUTING_EPSILON_END = 0.05
 ROUTING_WARMUP_TRANSITIONS = 1000
@@ -356,7 +363,8 @@ CHECKPOINT_EVALUATION_AGGREGATION_SCHEMA_VERSION = (
 ROUTING_REWARD_CONTRACT_VERSION = (
     "shared-complete-delivery-only-completed-hop-diagnostics-v12"
 )
-ROUTING_REWARD_BITS_PER_UNIT = 10_000.0
+# VERIFICATION-ONLY (P7): UAV_VERIFY_ROUTING_REWARD_BITS_PER_UNIT=1e6 expresses routing reward in Mbit.
+ROUTING_REWARD_BITS_PER_UNIT = float(os.environ.get("UAV_VERIFY_ROUTING_REWARD_BITS_PER_UNIT", "10000"))
 ROUTING_PROGRESS_REWARD_BETA = 0.0
 ROUTING_GS_PROGRESS_FORMULA = (
     "clip((d_3d(sender,GS)-d_3d(receiver,GS))/"
@@ -991,7 +999,8 @@ FORMAL_EXPERIMENT_DEFAULTS = {
         "batch_size": 64,
         "replay_size": MOVEMENT_REPLAY_CAPACITY,
         "warmup_joint_transitions": MOVEMENT_WARMUP_TRANSITIONS,
-        "gamma": 1.0,
+        # VERIFICATION-ONLY override (default keeps the formal gamma=1.0).
+        "gamma": float(os.environ.get("UAV_VERIFY_MOVEMENT_GAMMA", "1.0")),
         "tau": 0.005,
         "exploration_noise_start": 0.20,
         "exploration_noise_end": 0.05,
@@ -1037,7 +1046,12 @@ def movement_agent_configuration(method_spec: MethodSpec, training_config=None) 
     delay_cost_enabled = resolved_training.get("td3_delay_cost_enabled")
     if delay_cost_enabled is None:
         delay_cost_enabled = method_spec.td3_delay_cost_default_enabled
+    training_contract = movement_training_contract_metadata(
+        resolved_training, action_dim=NUM_UAV * 3
+    )
     return {
+        **training_contract,
+        **movement_control_metadata(resolved_training),
         "movement_agent_kind": method_spec.agent,
         "movement_agent_gamma": common["gamma"],
         "tau": common["tau"] if method_spec.learns_movement else None,
@@ -1054,7 +1068,11 @@ def movement_agent_configuration(method_spec: MethodSpec, training_config=None) 
         "replay_capacity": replay_capacity if learned else None,
         "warmup_joint_transitions": warmup if learned else None,
         "warmup_counter_source": "global_joint_transition_count" if learned else None,
-        "exploration_decay_origin": "first_post_warmup_transition" if learned else None,
+        "exploration_decay_origin": (
+            "first_post_warmup_transition"
+            if training_contract["movement_behavior_start_steps"] == warmup
+            else "first_post_behavior_start_transition"
+        ) if learned else None,
         "behavior_exploration_enabled": learned,
         "exploration_schedule_version": (
             EXPLORATION_SCHEDULE_VERSION if method_spec.learns_movement else None
@@ -1070,7 +1088,12 @@ def movement_agent_configuration(method_spec: MethodSpec, training_config=None) 
         "target_noise_clip": algorithm.get("target_noise_clip"),
         "twin_critics": bool(algorithm.get("twin_critics", False)),
         "optimizer_update_scope": (
-            "every_movement_transition_after_warmup" if learned else None
+            (
+                "every_movement_transition_after_warmup"
+                if training_contract["movement_critic_start_steps"] == warmup
+                and training_contract["movement_actor_start_steps"] == warmup
+                else "independent_critic_actor_start_steps"
+            ) if learned else None
         ),
         "action_projection_contract_version": (
             MOVEMENT_ACTION_PROJECTION_CONTRACT_VERSION
@@ -1113,8 +1136,8 @@ def movement_agent_configuration(method_spec: MethodSpec, training_config=None) 
                 )
             ),
             "evaluation_mode": TD3_DELAY_COST_EVALUATION_MODE,
-            "raw_cost": "first-time system deadline violations per movement interval",
-            "normalized_cost": "deadline_violated_packets / cost_scale_packets",
+            "raw_cost": ("signed sum of global slot cumulative-DVP increments with terminal target" if resolved_training.get("delay_constraint_mode") == "episode_rate_global" else "first-time system deadline violations per movement interval"),
+            "normalized_cost": ("fixed K_move * signed interval cost; legacy V/scale disabled" if resolved_training.get("delay_constraint_mode") == "episode_rate_global" else "deadline_violated_packets / cost_scale_packets"),
         },
     }
 
@@ -1181,14 +1204,9 @@ def exploration_schedule_configuration(config, method_spec: MethodSpec) -> dict:
         "movement_transitions_per_episode": movement_steps_per_episode,
         "routing_slots_per_episode": routing_slots_per_episode,
         "movement_interval_seconds": MOVEMENT_INTERVAL_SECONDS,
-        "movement_warmup_transitions": int(
-            values.get(
-                "warmup_joint_transitions",
-                FORMAL_EXPERIMENT_DEFAULTS["movement_hyperparameters"][
-                    "warmup_joint_transitions"
-                ],
-            )
-        ),
+        "movement_warmup_transitions": resolve_movement_training_timing(values)[
+            "movement_behavior_start_steps"
+        ],
         "exploration_counter_scope": {
             "movement": "post_warmup_joint_movement_transitions",
             "routing": "global_routing_slots_after_replay_warmup",
@@ -1253,7 +1271,7 @@ def routing_agent_configuration(method_spec: MethodSpec, training_config=None) -
             ROUTING_REPLAY_CAPACITY if learned else None
         ),
         "learning_rate": ROUTING_LEARNING_RATE if learned else None,
-        "gamma": ROUTING_GAMMA,
+        "gamma": (1.0 if resolved.get("delay_constraint_mode") == "episode_rate_global" else ROUTING_GAMMA),
         "tau": ROUTING_TAU if learned else None,
         "target_update_scope": "after_each_optimizer_event" if learned else None,
         "routing_mask_scope": ROUTING_MASK_SCOPE,
@@ -1287,6 +1305,7 @@ def resolve_method_training_config(config, method_spec: MethodSpec):
             resolved["dinkelbach_update_interval_episodes"] = (
                 method_spec.dinkelbach_update_interval_episodes
             )
+        validate_movement_control_configuration(resolved, method_spec)
         return resolved
     replacements = {}
     if getattr(config, "td3_delay_cost_enabled", None) is None:
@@ -1297,7 +1316,38 @@ def resolve_method_training_config(config, method_spec: MethodSpec):
         replacements["dinkelbach_update_interval_episodes"] = (
             method_spec.dinkelbach_update_interval_episodes
         )
-    return replace(config, **replacements) if replacements else config
+    resolved = replace(config, **replacements) if replacements else config
+    validate_movement_control_configuration(resolved, method_spec)
+    return resolved
+
+
+def validate_movement_control_configuration(config, method_spec: MethodSpec):
+    """The new height variant is an explicit Legacy-A TD3 comparison only."""
+    values = dict(config) if isinstance(config, dict) else asdict(config)
+    control = movement_control_metadata(values)
+    if control["movement_control_variant"] == "legacy":
+        return control
+    method = MethodSpec.parse(method_spec.method_id)
+    if method.method_id != "td3_dinkelbach" or method.agent != "td3" or method.routing != "safe_ddqn":
+        raise ValueError("height_feasible_antisat requires the Legacy A td3_dinkelbach + Safe-DDQN method")
+    if values.get("movement_critic_action_encoding", "raw_heading") != "raw_heading":
+        raise ValueError("height_feasible_antisat requires raw_heading (A); sin/cos B/D/E combinations are unsupported")
+    if values.get("delay_constraint_mode", "legacy") != "legacy":
+        raise ValueError("height_feasible_antisat cannot use episode_rate_global")
+    if values.get("td3_delay_cost_enabled", True) is False:
+        raise ValueError("height_feasible_antisat preserves A's enabled legacy movement delay cost")
+    required = {"routing_mode": "gs_reachable", "routing_slot_seconds": .25,
+                "task_reassignment_trigger_mode": "new_roi_periodic",
+                "task_reassignment_interval_seconds": 20}
+    mismatches = {key: (values.get(key), expected) for key, expected in required.items()
+                  if values.get(key) != expected}
+    if mismatches:
+        raise ValueError(f"height_feasible_antisat requires the original A routing/time/assignment settings: {mismatches}")
+    if values.get("mode") != "smoke":
+        starts = resolve_movement_training_timing(values)
+        if set(starts.values()) != {10000} or values.get("episode_seconds") != 500:
+            raise ValueError("formal height_feasible_antisat requires A:500 seconds and critic/actor/behavior starts10000; engineering low thresholds require mode='smoke'")
+    return control
 
 
 def effective_training_config(config, method_spec: MethodSpec) -> dict:
@@ -1305,7 +1355,18 @@ def effective_training_config(config, method_spec: MethodSpec) -> dict:
 
     config = resolve_method_training_config(config, method_spec)
     values = asdict(config) if not isinstance(config, dict) else dict(config)
+    if values.get("delay_constraint_mode", "legacy") == "legacy":
+        values = {key:value for key,value in values.items()
+                  if key != "delay_constraint_mode" and not key.startswith("episode_rate_")}
+    else:
+        from episode_rate_global import RateContextScales, context_metadata
+        values["episode_rate_context"] = context_metadata(RateContextScales(
+            values["episode_rate_count_scale"], values["episode_rate_coefficient_scale"], values["episode_rate_lambda_scale"]))
+        values["routing_state_dim"] = ROUTING_STATE_DIM + 4
+        values["movement_state_dim"] = 619 + 4
     movement = movement_agent_configuration(method_spec, config)
+    values.update(movement_training_contract_metadata(values, action_dim=NUM_UAV * 3))
+    values.update(movement_control_metadata(values))
     values["policy_delay"] = movement["policy_delay"]
     values["movement_agent_configuration"] = movement
     values["routing_agent_configuration"] = routing_agent_configuration(
@@ -1315,6 +1376,11 @@ def effective_training_config(config, method_spec: MethodSpec) -> dict:
         exploration_schedule_configuration(config, method_spec)
     )
     values.update(comparison_method_configuration(method_spec, config))
+    if values.get("delay_constraint_mode") == "episode_rate_global":
+        values.update(safe_ddqn_initial_lambda_cost=values["episode_rate_initial_lambda"],
+                      safe_ddqn_eta_c=values["episode_rate_eta_route"],
+                      routing_state_schema_version="routing-episode-rate-context-v2",
+                      movement_state_schema_version="movement-episode-rate-context-v1")
     configured_coefficients = {
         "c9": MOVEMENT_CONSTRAINT_WEIGHT_C9,
         "c10": MOVEMENT_CONSTRAINT_WEIGHT_C10,
@@ -1589,7 +1655,7 @@ def comparison_method_configuration(method_spec: MethodSpec, training_config=Non
             MAX_3D_COMMUNICATION_DISTANCE_M
         ),
         "routing_state_schema_version": ROUTING_STATE_SCHEMA_VERSION,
-        "routing_state_dim": ROUTING_STATE_DIM,
+        "routing_state_dim": ROUTING_STATE_DIM + (4 if (training_config.get("delay_constraint_mode") if isinstance(training_config,dict) else getattr(training_config,"delay_constraint_mode",None)) == "episode_rate_global" else 0),
         "routing_action_dim": ROUTING_ACTION_DIM,
         "routing_action_order": "UAV_0_through_UAV_N_minus_1_then_GS",
         "routing_action_selection_contract_version": (

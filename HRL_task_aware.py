@@ -125,6 +125,19 @@ from experiment_config import (
     normalize_task_reassignment_trigger_mode,
 )
 from movement_agents import create_movement_agent, sample_random_joint_action
+from movement_ablation import resolve_movement_training_timing
+from movement_action_encoding import normalize_critic_action_encoding
+from movement_control import (
+    HEIGHT_FEASIBLE_ANTISAT, normalize_movement_control_config,
+    policy_to_feasible_command,
+)
+from movement_control_diagnostics import (
+    HeightControlEpisodeSummary, persist_height_control_summary,
+)
+from movement_diagnostics import (
+    MovementTrainingLifecycle, MovementEpisodeDiagnostics, role_names,
+    write_episode_observation,
+)
 from observation_strategy import (
     ROUTING_STATE_DIM,
     apply_observation_strategy,
@@ -149,6 +162,10 @@ from routing_q_score_diagnostics import (
     RoutingTrainingEpisodeDiagnostics,
 )
 from routing_agents import create_routing_agent
+from episode_rate_global import (
+    EpisodeRateLedger, RateContextScales, aggregate_interval,
+    append_movement_context, append_routing_context, context_metadata,
+)
 from routing_lifecycle import RoutingLearnerLifecycle
 from routing_transition_ledger import RoutingTransitionLedger
 from training_checkpoint import (
@@ -364,6 +381,15 @@ class TrainingConfig:
     episode_seconds: int = int(PRODUCTION_EPISODE_HORIZON_SECONDS)
     routing_slot_seconds: float = ROUTING_SLOT_SECONDS
     warmup_joint_transitions: int = PRODUCTION_WARMUP_TRANSITIONS
+    movement_critic_action_encoding: str = "raw_heading"
+    movement_critic_start_steps: int | None = None
+    movement_actor_start_steps: int | None = None
+    movement_behavior_start_steps: int | None = None
+    movement_control_variant: str = "legacy"
+    movement_antisat_logit_limit: float = 3.0
+    movement_antisat_beta: float = 0.001
+    record_movement_diagnostics: bool = False
+    routing_cost_audit: bool = False
     batch_size: int = PRODUCTION_BATCH_SIZE
     policy_delay: int = PRODUCTION_POLICY_DELAY
     replay_max_size: int = FORMAL_EXPERIMENT_DEFAULTS["movement_hyperparameters"][
@@ -410,8 +436,67 @@ class TrainingConfig:
     td3_delay_cost_eta: float = TD3_DELAY_COST_ETA
     td3_delay_cost_initial_mu: float = TD3_DELAY_COST_INITIAL_MU
     routing_mode: str = DEFAULT_ROUTING_MODE
+    delay_constraint_mode: str = "legacy"
+    episode_rate_K_move: float | None = None
+    episode_rate_K_route: float | None = None
+    episode_rate_eta_move: float | None = None
+    episode_rate_eta_route: float | None = None
+    episode_rate_initial_mu: float | None = None
+    episode_rate_initial_lambda: float | None = None
+    episode_rate_count_scale: float = 100000.0
+    episode_rate_coefficient_scale: float = 10000.0
+    episode_rate_lambda_scale: float = 0.001
+    episode_rate_diagnostic_episodes: tuple = ()
+    episode_rate_diagnostic_max_records: int = 0
+    episode_rate_scale_source: str = "unspecified"
+    episode_rate_scale_artifact_sha256: str | None = None
+    episode_rate_pilot_max_episodes: int | None = None
 
     def __post_init__(self):
+        for key, value in normalize_movement_control_config(self).items():
+            setattr(self, key, value)
+        if self.delay_constraint_mode not in {"legacy", "episode_rate_global"}:
+            raise ValueError("unknown delay_constraint_mode")
+        if self.delay_constraint_mode == "episode_rate_global":
+            if self.episode_rate_scale_source == "predefined_experimental":
+                cap = self.episode_rate_pilot_max_episodes
+                if type(cap) is not int or not 1 <= cap <= 40 or not 1 <= self.total_episodes <= cap:
+                    raise ValueError("predefined experimental pilot is capped at 40 episodes / 20000 movement steps")
+                timing = resolve_movement_training_timing(self)
+                if tuple(timing[k] for k in ("movement_critic_start_steps", "movement_actor_start_steps", "movement_behavior_start_steps")) != (2000, 10000, 10000):
+                    raise ValueError("pilot requires the formal D start thresholds: 2000/10000/10000")
+            for key in ("episode_rate_K_move", "episode_rate_K_route",
+                        "episode_rate_count_scale", "episode_rate_coefficient_scale",
+                        "episode_rate_lambda_scale"):
+                value = getattr(self, key)
+                if value is None or not np.isfinite(value) or value <= 0:
+                    raise ValueError(f"{key} requires a calibrated, finite positive value")
+            for key in ("episode_rate_eta_move", "episode_rate_eta_route",
+                        "episode_rate_initial_mu", "episode_rate_initial_lambda"):
+                value = getattr(self, key)
+                if value is None or not np.isfinite(value) or value < 0:
+                    raise ValueError(f"{key} must be explicitly configured and nonnegative")
+            if float(self.episode_seconds) != 500.0 or float(self.routing_slot_seconds) != 0.25:
+                raise ValueError("episode_rate_global requires the true 500-second horizon")
+            if self.td3_delay_cost_enabled is False:
+                raise ValueError("episode_rate_global cannot disable its movement delay cost")
+            self.td3_delay_cost_enabled = True
+            self.td3_delay_cost_eta = float(self.episode_rate_eta_move)
+            self.td3_delay_cost_initial_mu = float(self.episode_rate_initial_mu)
+            if self.task_reassignment_trigger_mode != "new_roi_periodic" or self.task_reassignment_interval_seconds != 20:
+                raise ValueError("episode_rate_global requires new_roi_periodic / 20 seconds")
+            if self.routing_mode != "gs_reachable":
+                raise ValueError("episode_rate_global initially supports gs_reachable only")
+            detailed = (self.record_movement_diagnostics or self.routing_cost_audit
+                        or self.collect_packet_outcomes or self.routing_training_diagnostics)
+            if detailed:
+                raise ValueError("legacy detailed collectors are not bounded for this mode; use episode-rate diagnostic episode/row limits and --record-reward-steps")
+        self.movement_critic_action_encoding = normalize_critic_action_encoding(
+            self.movement_critic_action_encoding
+        )
+        resolve_movement_training_timing(self)
+        if type(self.record_movement_diagnostics) is not bool or type(self.routing_cost_audit) is not bool:
+            raise TypeError("movement diagnostics and routing cost audit flags must be boolean")
         self.routing_mode = normalize_routing_mode(self.routing_mode)
         if self.mode not in {"smoke", "train", "custom"}:
             raise ValueError(f"unsupported training mode: {self.mode}")
@@ -637,12 +722,26 @@ class TD3DelayCostState:
             self.last_update_status = "skipped_no_eligible_packets"
             return float(self.current_mu_delay)
         probability = violated / float(eligible)
-        self.current_mu_delay = max(
-            0.0,
-            float(self.current_mu_delay)
-            + float(self.eta_delay)
-            * (probability - float(self.target_probability)),
-        )
+        # VERIFICATION-ONLY (P5): optional movement-dual target override (default: formal 5%).
+        verify_target = os.environ.get("UAV_VERIFY_MU_TARGET")
+        target = float(verify_target) if verify_target is not None else float(self.target_probability)
+        if os.environ.get("UAV_VERIFY_DUAL_RELATIVE") == "1":
+            # VERIFICATION-ONLY (P7): relative-error dual step, clipped to [-1, 3].
+            relative = float(np.clip((probability - target) / target, -1.0, 3.0))
+            self.current_mu_delay = max(
+                0.0, float(self.current_mu_delay) + float(self.eta_delay) * relative
+            )
+        else:
+            self.current_mu_delay = max(
+                0.0,
+                float(self.current_mu_delay)
+                + float(self.eta_delay)
+                * (probability - target),
+            )
+        # VERIFICATION-ONLY: optional upper bound on the movement delay dual.
+        verify_mu_max = os.environ.get("UAV_VERIFY_MU_MAX")
+        if verify_mu_max is not None:
+            self.current_mu_delay = min(self.current_mu_delay, float(verify_mu_max))
         self.update_count += 1
         self.last_update_status = "updated"
         return float(self.current_mu_delay)
@@ -1068,8 +1167,14 @@ def _run_routing_slot(
     routing_loop_diagnostics=None,
     delay_diagnostics=None,
     mutual_next_hop_guard=False,
+    episode_rate_ledger=None,
+    rate_context_scales=None,
+    episode_rate_steps=None,
+    routing_action_override=None,
+    routing_execution_summary=None,
 ):
     del routing_masks
+    rate_mode = episode_rate_ledger is not None
     mutual_next_hop_guard = resolve_routing_guard(
         getattr(packet_engine, "routing_mode", DEFAULT_ROUTING_MODE),
         mutual_next_hop_guard,
@@ -1106,6 +1211,10 @@ def _run_routing_slot(
             routing_transition_ledger.finalize_packet(
                 violation["packet_id"], violated=True
             )
+    if os.environ.get("UAV_VERIFY_LOCK_RELEASE") == "1":
+        # Verification option A: unlock HOL packets whose locked receiver is no longer admissible,
+        # before this slot's masks, states and backlog snapshot are built.
+        packet_engine.verify_release_stale_locks(env)
     backlog_before = _active_backlog(packet_engine)
     routing_decision_uav_ids = list(range(int(env.num_UAV)))
     start_of_slot_hol_by_sender = {
@@ -1119,7 +1228,6 @@ def _run_routing_slot(
     effective_masks = packet_engine.get_policy_action_masks(
         env, physical_masks
     )
-
     physical_states = {
         uid: packet_engine.get_state_ta(
             env,
@@ -1143,6 +1251,13 @@ def _run_routing_slot(
                 f"expected ({ROUTING_STATE_DIM},)"
             )
 
+    if rate_mode:
+        states = {uid: append_routing_context(
+            state, episode_rate_ledger.V, episode_rate_ledger.N,
+            ddqn.lambda_cost * ddqn.episode_rate_K_route, rate_context_scales,
+            remaining_time=(500.0 - float(current_time)) / 500.0
+        ) for uid, state in states.items()}
+
     next_hops, selection_diagnostics, selection_context = _select_routing_actions(
         ddqn,
         states,
@@ -1160,11 +1275,23 @@ def _run_routing_slot(
         ),
         mutual_next_hop_guard=mutual_next_hop_guard,
         slot_index=absolute_slot,
+        routing_action_override=routing_action_override,
     )
     applied_effective_masks = selection_context["applied_effective_masks"]
     selection_masks = selection_context["selection_masks"]
+    if routing_execution_summary is not None:
+        routing_execution_summary.observe_selection(env=env,
+            hol_by_sender=start_of_slot_hol_by_sender, actions=next_hops,
+            masks=selection_masks, current_time=current_time)
     if write_replay:
-        if routing_transition_ledger is not None:
+        if rate_mode:
+            # The successor is the actual next slot decision observation, after
+            # mobility/channel/role preparation, rather than a premature copy.
+            for uid, previous in list(pending_routing_transitions.items()):
+                routing_buffer.add(**previous, next_state=states[uid],
+                                   next_action_mask=selection_masks[uid])
+            pending_routing_transitions.clear()
+        elif routing_transition_ledger is not None:
             routing_transition_ledger.finalize_causality(
                 states, start_of_slot_hol_by_sender,
                 action_masks=selection_masks,
@@ -1312,6 +1439,8 @@ def _run_routing_slot(
                 packet_id=None,
             )
     def observe_hop(event):
+        if routing_execution_summary is not None:
+            routing_execution_summary.observe_hop(event,packet_engine)
         if routing_loop_diagnostics is not None:
             routing_loop_diagnostics.observe_hop_event(event)
         if delay_diagnostics is not None:
@@ -1345,7 +1474,7 @@ def _run_routing_slot(
         stall_diagnostic_context=stall_diagnostic_context,
         uav_hop_observer=(
             observe_hop
-            if routing_loop_diagnostics is not None or delay_diagnostics is not None
+            if routing_loop_diagnostics is not None or delay_diagnostics is not None or routing_execution_summary is not None
             else None
         ),
         held_action_packet_observer=(
@@ -1354,6 +1483,8 @@ def _run_routing_slot(
             else None
         ),
     )
+    if routing_execution_summary is not None:
+        routing_execution_summary.observe_slot_result(slot_result)
     if delay_diagnostics is not None:
         delay_diagnostics.observe_slot_result(
             env=env,
@@ -1378,6 +1509,13 @@ def _run_routing_slot(
             )
         )
     env.current_time = float(current_time) + step_time
+    rate_step = None
+    if rate_mode:
+        counts = packet_engine.deadline_slot_qos_counts(current_time, env.current_time)
+        rate_step = episode_rate_ledger.advance(
+            absolute_slot, counts["violated_packets"], counts["eligible_packets"], terminal=done)
+        if episode_rate_steps is not None:
+            episode_rate_steps.append(rate_step)
     if routing_training_diagnostics is not None:
         routing_training_diagnostics.add_slot(
             slot_result["total_all_useful_bits"],
@@ -1393,7 +1531,29 @@ def _run_routing_slot(
             violation_stats[task_type]["deadline_violated_packets"] += 1
         else:
             violation_stats[task_type]["timely_delivered_packets"] += 1
-    if write_replay:
+    if write_replay and rate_mode:
+        for uid in routing_decision_uav_ids:
+            row = dict(
+                state=states[uid].copy(), action=int(next_hops.get(uid, uid)),
+                reward=float(slot_result["total_routing_reward"]), done=bool(done),
+                rate_signed_cost=rate_step.signed_c,
+                rate_pre_V=rate_step.pre_V, rate_pre_N=rate_step.pre_N,
+                rate_post_V=rate_step.post_V, rate_post_N=rate_step.post_N,
+                sender_id=uid, slot_index=absolute_slot,
+                action_mask=selection_masks[uid].copy(), tag_gt=int(env.num_GT),
+                episode_id=int(getattr(packet_engine, "episode_rate_episode_id", -1)),
+            )
+            if done:
+                # The terminal successor is never bootstrapped; its context is
+                # nevertheless the observed post-slot count and current dual.
+                terminal_state = append_routing_context(
+                    states[uid][:-4], rate_step.post_V, rate_step.post_N,
+                    ddqn.lambda_cost * ddqn.episode_rate_K_route, rate_context_scales, remaining_time=0.0)
+                routing_buffer.add(**row, next_state=terminal_state,
+                                   next_action_mask=selection_masks[uid])
+            else:
+                pending_routing_transitions[uid] = row
+    if write_replay and not rate_mode:
         if routing_transition_ledger is not None:
             if packet_cost_attribution:
                 for use in slot_result["packet_decision_uses"]:
@@ -1516,6 +1676,7 @@ def _select_routing_actions(
     capture_diagnostics=False,
     mutual_next_hop_guard=False,
     slot_index=None,
+    routing_action_override=None,
 ):
     """Select one action per UAV, optionally with the evaluation-only guard."""
 
@@ -1669,6 +1830,14 @@ def _select_routing_actions(
             }
         else:
             action, detail = select_one(uid, working_mask)
+        override = routing_action_override or getattr(ddqn, "diagnostic_routing_action_override", None)
+        if override is not None:
+            replacement = override(uid=uid, slot_index=slot_index,
+                                   state=states[uid].copy(), mask=formal_mask.copy(),
+                                   selected_action=int(action), selected_prefix=dict(actions))
+            if replacement is not None:
+                action = int(replacement)
+                detail = dict(detail, decision_branch="fixed_calibration_candidate")
         if not bool(formal_mask[int(action)]):
             raise AssertionError(
                 f"routing policy selected illegal action {action} for UAV {uid}"
@@ -1870,6 +2039,8 @@ def _interval_reward(
     deadline_violated_count=0,
     mu_delay=0.0,
     delay_cost_scale_packets=1.0,
+    rate_signed_cost=None,
+    episode_rate_K=None,
 ):
     if reward_mode == "dinkelbach":
         objective = float(delivered_mbits) - float(current_lambda) * float(energy)
@@ -1885,7 +2056,13 @@ def _interval_reward(
         c10_penalty_enabled=c10_penalty_enabled,
     )
     delay_cost = 0.0
-    if td3_delay_cost_enabled:
+    if rate_signed_cost is not None:
+        if episode_rate_K is None or not np.isfinite(episode_rate_K) or episode_rate_K <= 0:
+            raise ValueError("episode-rate reward requires positive K")
+        if not np.isfinite(rate_signed_cost) or not np.isfinite(mu_delay) or mu_delay < 0:
+            raise ValueError("episode-rate reward requires finite signed cost and nonnegative mu")
+        delay_cost = float(mu_delay) * float(episode_rate_K) * float(rate_signed_cost)
+    elif td3_delay_cost_enabled:
         scale = float(delay_cost_scale_packets)
         multiplier = float(mu_delay)
         violated = int(deadline_violated_count)
@@ -2033,6 +2210,9 @@ def _full_training_state(
     routing_transition_state=None,
     packet_engine_state=None,
     llm_explorer_state=None,
+    movement_training_lifecycle=None,
+    routing_cost_audit_state=None,
+    episode_rate_global_state=None,
 ):
     completed_episode_count = int(episode) + 1
     if lambda_cost_used_log is None:
@@ -2171,6 +2351,12 @@ def _full_training_state(
         "channel_lifecycle_state": copy.deepcopy(channel_lifecycle_state),
         "routing_transition_state": copy.deepcopy(routing_transition_state),
         "packet_engine_state": copy.deepcopy(packet_engine_state),
+        **({"episode_rate_global_state": copy.deepcopy(episode_rate_global_state)}
+           if episode_rate_global_state is not None else {}),
+        **({"movement_training_lifecycle": copy.deepcopy(movement_training_lifecycle)}
+           if movement_training_lifecycle is not None else {}),
+        **({"routing_cost_audit_state": copy.deepcopy(routing_cost_audit_state)}
+           if routing_cost_audit_state is not None else {}),
         **(
             {"llm_explorer_state": copy.deepcopy(llm_explorer_state)}
             if llm_explorer_state is not None
@@ -2485,6 +2671,8 @@ def _evaluation_state_snapshot(
         if replay is None:
             return None
         size = int(replay.size)
+        if getattr(replay, "delay_cost_mode", None) == "episode_rate_global":
+            fields = replay.all_fields
         snapshot = {
             "size": size,
             "ptr": int(replay.ptr),
@@ -2583,6 +2771,8 @@ def _evaluation_state_snapshot(
             "movement_agent_kind": kind,
             "movement_critic": int(movement_agent.num_critic_update_iteration),
             "movement_actor": int(movement_agent.num_actor_update_iteration),
+            "movement_target_critic": int(getattr(movement_agent, "num_target_critic_update_iteration", movement_agent.num_actor_update_iteration)),
+            "movement_target_actor": int(getattr(movement_agent, "num_target_actor_update_iteration", movement_agent.num_actor_update_iteration)),
             "movement_training": int(movement_agent.num_training),
             "ddqn_training": int(ddqn.num_training),
             "ddqn_loss_log": list(ddqn.loss_log),
@@ -2800,6 +2990,72 @@ def _assert_episode_routing_reward_consistency(
     return tolerance
 
 
+def _verify_pbrs_potential_from_parts(parts):
+    """VERIFICATION-ONLY (P3): per-UAV potential Phi_i = a_fov*sensing utility_i + a_com*S2U quality_i."""
+    a_fov = float(os.environ.get("UAV_VERIFY_PBRS_FOV_SCALE", "5"))
+    a_com = float(os.environ.get("UAV_VERIFY_PBRS_COM_SCALE", "5"))
+    a_conn = float(os.environ.get("UAV_VERIFY_PBRS_CONN_SCALE", "5"))
+    phi = (
+        a_fov * np.asarray(parts["verify_fov_utility_by_uav"], dtype=np.float64)
+        + a_com * np.asarray(parts["verify_com_quality_by_uav"], dtype=np.float64)
+    )
+    if "verify_conn_potential_by_uav" in parts:   # P4 connectivity potential
+        phi = phi + a_conn * np.asarray(parts["verify_conn_potential_by_uav"], dtype=np.float64)
+    return phi
+
+
+def _verify_heuristic_joint_action(env, movement_mask, mode):
+    """VERIFICATION-ONLY rule-based movement for evaluation.
+
+    hover: every active UAV hovers (speed -1, heading 0, vertical 0).
+    goto : every active UAV flies at UAV_VERIFY_HEURISTIC_SPEED m/s (default 5)
+           straight toward its own target (FOV -> assigned ROI, else COM -> SR),
+           and hovers once the horizontal distance is within
+           UAV_VERIFY_HEURISTIC_STOP_M (default 60 m). Altitude command is 0.
+    Returns the joint action in the policy's normalized [-1, 1] domain.
+    """
+    speed_mps = float(os.environ.get("UAV_VERIFY_HEURISTIC_SPEED", "5.0"))
+    stop_m = float(os.environ.get("UAV_VERIFY_HEURISTIC_STOP_M", "60.0"))
+    action = np.zeros((NUM_UAV, 3), dtype=np.float32)
+    action[:, 0] = -1.0
+    if mode == "hover":
+        return action.reshape(-1)
+    distances = []
+    for uid in range(NUM_UAV):
+        if not bool(movement_mask[uid]):
+            continue
+        uav = env.uav_dict[uid]
+        tasks = env.multi_tasks.get(uid, [])
+        target = None
+        for task in tasks:
+            if task.get("task_type") == "FOV":
+                target = tuple(float(v) for v in task["target_pos"])[:2]
+                break
+        if target is None:
+            for task in tasks:
+                if task.get("task_type") == "COM":
+                    sr_position = env.SR_teams[int(task["target_obj_id"])].get_position()
+                    target = tuple(float(v) for v in sr_position)[:2]
+                    break
+        if target is None:
+            continue
+        dx, dy = target[0] - float(uav.x_u), target[1] - float(uav.y_u)
+        dist = math.hypot(dx, dy)
+        distances.append(dist)
+        if dist <= stop_m:
+            continue
+        speed = min(speed_mps, dist - stop_m, 10.0)
+        heading = math.atan2(dy, dx) / math.pi
+        if heading >= 1.0:
+            heading -= 2.0
+        action[uid, 0] = speed / 5.0 - 1.0
+        action[uid, 1] = heading
+    if os.environ.get("UAV_VERIFY_HEURISTIC_DEBUG") == "1" and distances:
+        print(f"[verify-heuristic] t={getattr(env, 'current_time', float('nan'))} "
+              f"active={len(distances)} mean_target_dist_m={np.mean(distances):.1f}")
+    return action.reshape(-1)
+
+
 def train(
     config=None,
     *,
@@ -2840,6 +3096,10 @@ def train(
     reward_step_record_sink=None,
     collect_delay_diagnostics=False,
     delay_diagnostic_sink=None,
+    diagnostic_controller=None,
+    evaluation_episode_indices=None,
+    routing_execution_summary=None,
+    runtime_observer=None,
 ):
     if config is None:
         raise ValueError(
@@ -2847,6 +3107,10 @@ def train(
             "formal_training_config(total_episodes)"
         )
     method_spec = method_spec or MethodSpec()
+    if diagnostic_controller is not None and not evaluation:
+        raise ValueError("movement diagnosis controls are evaluation-only")
+    if evaluation_episode_indices is not None and not evaluation:
+        raise ValueError("selected evaluation episodes are evaluation-only")
     formal_evaluation = bool(formal_evaluation)
     collect_delay_diagnostics = bool(collect_delay_diagnostics)
     if collect_delay_diagnostics and not evaluation:
@@ -2897,6 +3161,18 @@ def train(
         if key != "method_id"
     })
     config = resolve_method_training_config(config, method_spec)
+    if config.movement_control_variant == HEIGHT_FEASIBLE_ANTISAT and not mutual_next_hop_guard:
+        raise ValueError("height_feasible_antisat preserves original A's enabled mutual-next-hop guard")
+    rate_mode = config.delay_constraint_mode == "episode_rate_global"
+    if rate_mode and (method_spec.method_id != "td3_dinkelbach"
+                      or method_spec.routing != "safe_ddqn"
+                      or method_spec.c10_penalty_enabled):
+        raise ValueError("episode_rate_global supports only unshaped A/D td3_dinkelbach + Safe-DDQN")
+    rate_scales = RateContextScales(config.episode_rate_count_scale,
+                                   config.episode_rate_coefficient_scale,
+                                   config.episode_rate_lambda_scale) if rate_mode else None
+    routing_state_dim = ROUTING_STATE_DIM + (4 if rate_mode else 0)
+    movement_timing = resolve_movement_training_timing(config)
     if not method_spec.llm_explorer_enabled and (
         llm_explorer_mock
         or llm_explorer_client is not None
@@ -2957,7 +3233,7 @@ def train(
         if potential_design is not None
         else None
     )
-    movement_state_dim = MOVEMENT_STATE_DIM + (
+    movement_state_dim = MOVEMENT_STATE_DIM + (4 if rate_mode else 0) + (
         int(llm_identity["feature_count"]) if llm_identity is not None else 0
     )
     llm_checkpoint_artifact = None
@@ -3061,8 +3337,11 @@ def train(
         raise ValueError("evaluation requires the checkpoint training seed")
     if evaluation and config.resume_dir is not None:
         raise ValueError("evaluation cannot load a full-resume training state")
-    if transition_observer is not None and not evaluation:
-        raise ValueError("transition collection is available only in evaluation")
+    if transition_observer is not None and not evaluation and runtime_observer is None:
+        raise ValueError(
+            "training transition observation requires an explicit runtime observer; "
+            "standalone transition collection is available only in evaluation"
+        )
     sampling_mode = bool(sampling_mode)
     if sampling_mode:
         if not evaluation or transition_observer is None:
@@ -3198,10 +3477,11 @@ def train(
         )
     ddqn = create_routing_agent(
         method_spec,
-        ROUTING_STATE_DIM,
+        routing_state_dim,
         env.num_UAV + 1,
         rng_streams=rng_streams,
         evaluation=evaluation,
+        training_config=config,
     )
     if getattr(ddqn, "routing_agent_kind", None) == "safe_ddqn":
         ddqn.set_training_diagnostics_enabled(
@@ -3221,6 +3501,9 @@ def train(
             record_auxiliary=not evaluation,
             record_llm_reward=method_spec.llm_enabled,
             record_potential_shaping=method_spec.potential_enabled,
+            delay_cost_mode=config.delay_constraint_mode,
+            episode_rate_K=config.episode_rate_K_move,
+            rate_context_scales=rate_scales,
         )
         if method_spec.learns_movement
         else None
@@ -3229,7 +3512,9 @@ def train(
         utils_update_v2.ReplayBufferDiscrete(
             ROUTING_STATE_DIM,
             env.num_UAV + 1,
-            max_size=ROUTING_REPLAY_CAPACITY,
+            # Diagnostic evaluation never inserts or samples learning data.
+            # Keep its empty replay small without altering ordinary runs.
+            max_size=(1 if diagnostic_controller is not None else ROUTING_REPLAY_CAPACITY),
             n_step=1,
             gamma=0.99,
             rng=rng_streams.numpy(
@@ -3241,6 +3526,13 @@ def train(
         if method_spec.learns_routing
         else None
     )
+    if rate_mode:
+        routing_replay = utils_update_v2.ReplayBufferEpisodeRateRouting(
+            routing_state_dim, env.num_UAV + 1,
+            max_size=(1 if diagnostic_controller is not None else ROUTING_REPLAY_CAPACITY),
+            rng=rng_streams.numpy("safe_ddqn_replay_sampling"),
+            episode_rate_K=config.episode_rate_K_route, rate_context_scales=rate_scales,
+        )
     routing_lifecycle = (
         RoutingLearnerLifecycle(
             update_interval_slots=config.routing_update_interval_slots,
@@ -3251,7 +3543,7 @@ def train(
         else None
     )
     routing_transition_ledger = (
-        RoutingTransitionLedger() if method_spec.learns_routing else None
+        RoutingTransitionLedger() if method_spec.learns_routing and not rate_mode else None
     )
     routing_q_score_accumulator = (
         RoutingQScoreDiagnosticAccumulator()
@@ -3475,7 +3767,7 @@ def train(
         experiment_identity.update(copy.deepcopy(training_run_provenance))
     history_identity = None
     training_history_rows = []
-    if config.run_directory is not None:
+    if config.run_directory is not None and not evaluation:
         if scenario_manifest is None or config.random_seed is None:
             raise ValueError(
                 "persistent training history requires a manifest and training seed"
@@ -3498,7 +3790,7 @@ def train(
             ddqn,
             movement_state_dim=movement_state_dim,
             joint_action_dim=JOINT_ACTION_DIM,
-            routing_state_dim=ROUTING_STATE_DIM,
+            routing_state_dim=routing_state_dim,
             calibration=calibration,
             allow_safe_constraint_config_mismatch=True,
             expected_experiment_metadata={
@@ -3652,6 +3944,17 @@ def train(
     lambda_used_log = []
     lambda_after_episode_log = []
     total_joint_transitions = 0
+    movement_lifecycle = MovementTrainingLifecycle()
+    movement_diagnostic_summaries = []
+    movement_diagnostic_paths = []
+    routing_cost_audit_summaries = []
+    routing_cost_audit_collector = None
+    if config.routing_cost_audit:
+        from routing_cost_audit import RoutingCostAuditCollector
+        routing_cost_audit_collector = RoutingCostAuditCollector()
+        routing_cost_audit_collector.attach(
+            packet_engine=packet_engine, ledger=routing_transition_ledger, replay=routing_replay
+        )
     routing_slots_executed = 0
     td3_noise_log = []
     routing_epsilon_log = []
@@ -3681,7 +3984,7 @@ def train(
             routing_replay=routing_replay,
             movement_state_dim=movement_state_dim,
             joint_action_dim=JOINT_ACTION_DIM,
-            routing_state_dim=ROUTING_STATE_DIM,
+            routing_state_dim=routing_state_dim,
             calibration=calibration,
             expected_experiment_metadata={
                 "method_spec_fingerprint": method_spec.compatible_fingerprints,
@@ -3728,6 +4031,27 @@ def train(
             rnd_explorer=rnd_explorer,
         )
         training_state = restored["training_state"]
+        saved_movement_lifecycle = training_state.get("movement_training_lifecycle")
+        if saved_movement_lifecycle is not None:
+            movement_lifecycle = MovementTrainingLifecycle(saved_movement_lifecycle)
+            if movement_lifecycle.data["movement_environment_steps"] != int(training_state["total_joint_transitions"]):
+                raise RuntimeError("movement lifecycle environment-step count conflicts with checkpoint")
+        else:
+            # Legacy checkpoints did not record first-event timestamps. Preserve
+            # the restored counters and explicitly leave those events unknown.
+            movement_lifecycle.data.update({
+                "movement_environment_steps": int(training_state["total_joint_transitions"]),
+                "critic_updates": int(movement_agent.num_critic_update_iteration),
+                "actor_updates": int(movement_agent.num_actor_update_iteration),
+                "target_critic_updates": int(getattr(movement_agent, "num_target_critic_update_iteration", movement_agent.num_actor_update_iteration)),
+                "target_actor_updates": int(getattr(movement_agent, "num_target_actor_update_iteration", movement_agent.num_actor_update_iteration)),
+                "first_events_before_resume_unknown": True,
+            })
+        if routing_cost_audit_collector is not None and training_state.get("routing_cost_audit_state") is not None:
+            routing_cost_audit_collector = RoutingCostAuditCollector.from_state_dict(training_state["routing_cost_audit_state"])
+            routing_cost_audit_collector.attach(
+                packet_engine=packet_engine, ledger=routing_transition_ledger, replay=routing_replay
+            )
         if llm_explorer is not None:
             explorer_state = training_state.get("llm_explorer_state")
             if explorer_state is None:
@@ -3870,7 +4194,7 @@ def train(
                 checkpoint_rows=training_state["training_history_rows"],
             )
         expected_post_warmup = max(
-            total_joint_transitions - config.warmup_joint_transitions, 0
+            total_joint_transitions - movement_timing["movement_behavior_start_steps"], 0
         )
         if int(training_state["td3_post_warmup_transition"]) != expected_post_warmup:
             raise RuntimeError("TD3 exploration counter is inconsistent with replay history")
@@ -3910,9 +4234,19 @@ def train(
             config.run_directory, history_identity
         )
 
+    if diagnostic_controller is not None:
+        diagnostic_controller.configure_models(locals())
+        lambda_ee = float(dinkelbach_state.current_lambda)
+    if runtime_observer is not None:
+        if not callable(runtime_observer):
+            raise TypeError("runtime_observer must be callable")
+        runtime_observer(dict(movement_agent=movement_agent,ddqn=ddqn,
+            joint_replay=joint_replay,routing_replay=routing_replay,config=config,
+            movement_lifecycle=movement_lifecycle))
+
     schedule_counters_before = {
         "movement_post_warmup_transition_count": max(
-            total_joint_transitions - config.warmup_joint_transitions, 0
+            total_joint_transitions - movement_timing["movement_behavior_start_steps"], 0
         ),
         "routing_lifecycle_state": (
             routing_lifecycle.state_dict()
@@ -3953,7 +4287,16 @@ def train(
 
     ddqn_action_selections = 0
     executed_scenario_ids = []
-    for episode in range(start_episode, config.total_episodes):
+    evaluation_indices = (
+        tuple(int(index) for index in evaluation_episode_indices)
+        if evaluation_episode_indices is not None else None
+    )
+    if evaluation_indices is not None and (
+        not evaluation_indices or len(set(evaluation_indices)) != len(evaluation_indices)
+        or any(index < 0 or index >= config.total_episodes for index in evaluation_indices)
+    ):
+        raise ValueError("evaluation episode indices must be unique valid scenario indices")
+    for episode in (evaluation_indices if evaluation_indices is not None else range(start_episode, config.total_episodes)):
         if scenario_manifest is None:
             env.num_GT = int(
                 env.environment_rng.integers(ROI_COUNT_MIN, ROI_COUNT_MAX + 1)
@@ -3967,10 +4310,29 @@ def train(
         executed_scenario_ids.append(scenario_id)
         env.active_episode_index = int(episode)
         env.prepare_initial_movement_interval()
+        if config.movement_control_variant == HEIGHT_FEASIBLE_ANTISAT:
+            movement_agent.configure_height_control(
+                [[float(env.uav_dict[uid].min_AGL), float(env.uav_dict[uid].max_AGL)]
+                 for uid in range(env.num_UAV)],
+                command_seconds=MOVEMENT_INTERVAL_SECONDS,
+            )
+        episode_height_control_summary = (
+            HeightControlEpisodeSummary(config.movement_antisat_logit_limit,
+                                        MOVEMENT_INTERVAL_SECONDS)
+            if config.movement_control_variant == HEIGHT_FEASIBLE_ANTISAT else None
+        )
         episode_dual_task_accumulator = (
             empty_dual_task_accumulator() if collect_sr_speed_diagnostics else None
         )
         packet_engine.reset_packet_state()
+        if routing_execution_summary is not None:
+            routing_execution_summary.begin_episode(episode)
+        if routing_cost_audit_collector is not None:
+            routing_cost_audit_collector.begin_episode(episode=episode + 1, scenario_id=scenario_id)
+        episode_movement_diagnostics = (
+            MovementEpisodeDiagnostics(episode, scenario_id, env.num_UAV)
+            if config.record_movement_diagnostics else None
+        )
         delay_diagnostic_collector = (
             DelayDiagnosticEpisodeCollector(
                 scenario_id=scenario_id,
@@ -4019,7 +4381,7 @@ def train(
         if llm_explorer is not None:
             episode_sigma_start = movement_behavior_noise(
                 max(
-                    total_joint_transitions - config.warmup_joint_transitions,
+                    total_joint_transitions - movement_timing["movement_behavior_start_steps"],
                     0,
                 ),
                 td3_schedule_decay,
@@ -4095,6 +4457,9 @@ def train(
         episode_deadline_eligible_count = 0
         episode_deadline_violated_count = 0
         episode_normalized_delay_cost = 0.0
+        episode_rate_ledger = EpisodeRateLedger() if rate_mode else None
+        episode_rate_interval_total = 0.0
+        packet_engine.episode_rate_episode_id = int(episode)
         episode_weighted_delay_cost = 0.0
         episode_delivered_mbits = 0.0
         episode_energy = 0.0
@@ -4194,12 +4559,102 @@ def train(
         expected_next_movement_state = None
         expected_next_movement_mask = None
 
-        for interval in range(config.episode_seconds):
+        diagnostic_start_interval = 0
+        if diagnostic_controller is not None:
+            restored_diagnostic_context = diagnostic_controller.restore_runtime(locals())
+            if restored_diagnostic_context is not None:
+                # Explicit assignments restore fast locals; locals().update is unsafe.
+                ddqn_action_selections = restored_diagnostic_context["ddqn_action_selections"]
+                delay_diagnostic_collector = restored_diagnostic_context["delay_diagnostic_collector"]
+                energy_evaluations = restored_diagnostic_context["energy_evaluations"]
+                env = restored_diagnostic_context["env"]
+                environment_actor_calls = restored_diagnostic_context["environment_actor_calls"]
+                episode_actor_updates_before = restored_diagnostic_context["episode_actor_updates_before"]
+                episode_applied_constraint_penalty_sum = restored_diagnostic_context["episode_applied_constraint_penalty_sum"]
+                episode_base_movement_reward = restored_diagnostic_context["episode_base_movement_reward"]
+                episode_behavior_noise_values = restored_diagnostic_context["episode_behavior_noise_values"]
+                episode_c10_penalty_samples = restored_diagnostic_context["episode_c10_penalty_samples"]
+                episode_c10_penalty_sum = restored_diagnostic_context["episode_c10_penalty_sum"]
+                episode_c10_satisfied_pairs = restored_diagnostic_context["episode_c10_satisfied_pairs"]
+                episode_c10_step_mean_sum = restored_diagnostic_context["episode_c10_step_mean_sum"]
+                episode_c10_violated_pairs = restored_diagnostic_context["episode_c10_violated_pairs"]
+                episode_c9_penalty_samples = restored_diagnostic_context["episode_c9_penalty_samples"]
+                episode_c9_penalty_sum = restored_diagnostic_context["episode_c9_penalty_sum"]
+                episode_c9_satisfied_pairs = restored_diagnostic_context["episode_c9_satisfied_pairs"]
+                episode_c9_step_mean_sum = restored_diagnostic_context["episode_c9_step_mean_sum"]
+                episode_c9_violated_pairs = restored_diagnostic_context["episode_c9_violated_pairs"]
+                episode_com_in_range_pairs = restored_diagnostic_context["episode_com_in_range_pairs"]
+                episode_com_out_of_range_pairs = restored_diagnostic_context["episode_com_out_of_range_pairs"]
+                episode_com_range_penalty_samples = restored_diagnostic_context["episode_com_range_penalty_samples"]
+                episode_com_range_penalty_sum = restored_diagnostic_context["episode_com_range_penalty_sum"]
+                episode_com_step_raw_mean_sum = restored_diagnostic_context["episode_com_step_raw_mean_sum"]
+                episode_com_step_weighted_penalty_sum = restored_diagnostic_context["episode_com_step_weighted_penalty_sum"]
+                episode_critic_updates_before = restored_diagnostic_context["episode_critic_updates_before"]
+                episode_deadline_eligible_count = restored_diagnostic_context["episode_deadline_eligible_count"]
+                episode_deadline_violated_count = restored_diagnostic_context["episode_deadline_violated_count"]
+                episode_delivered_mbits = restored_diagnostic_context["episode_delivered_mbits"]
+                episode_dual_task_accumulator = restored_diagnostic_context["episode_dual_task_accumulator"]
+                episode_energy = restored_diagnostic_context["episode_energy"]
+                episode_existing_movement_reward = restored_diagnostic_context["episode_existing_movement_reward"]
+                episode_final_movement_reward = restored_diagnostic_context["episode_final_movement_reward"]
+                episode_guidance = restored_diagnostic_context["episode_guidance"]
+                episode_joint_transitions_before = restored_diagnostic_context["episode_joint_transitions_before"]
+                episode_lambda = restored_diagnostic_context["episode_lambda"]
+                episode_lambda_cost = restored_diagnostic_context["episode_lambda_cost"]
+                episode_llm_extra_reward = restored_diagnostic_context["episode_llm_extra_reward"]
+                episode_llm_feature_contributions = restored_diagnostic_context["episode_llm_feature_contributions"]
+                episode_movement_diagnostics = restored_diagnostic_context["episode_movement_diagnostics"]
+                episode_mu_delay = restored_diagnostic_context["episode_mu_delay"]
+                episode_normalized_delay_cost = restored_diagnostic_context["episode_normalized_delay_cost"]
+                episode_potential_shaping = restored_diagnostic_context["episode_potential_shaping"]
+                episode_raw_reward_stats = restored_diagnostic_context["episode_raw_reward_stats"]
+                episode_reward = restored_diagnostic_context["episode_reward"]
+                episode_rnd_normalized_bonuses = restored_diagnostic_context["episode_rnd_normalized_bonuses"]
+                episode_rnd_predictor_losses = restored_diagnostic_context["episode_rnd_predictor_losses"]
+                episode_rnd_raw_errors = restored_diagnostic_context["episode_rnd_raw_errors"]
+                episode_rnd_weighted_bonuses = restored_diagnostic_context["episode_rnd_weighted_bonuses"]
+                episode_routing_cost_total_added_before = restored_diagnostic_context["episode_routing_cost_total_added_before"]
+                episode_routing_cost_updates_before = restored_diagnostic_context["episode_routing_cost_updates_before"]
+                episode_routing_reward = restored_diagnostic_context["episode_routing_reward"]
+                episode_routing_reward_total_added_before = restored_diagnostic_context["episode_routing_reward_total_added_before"]
+                episode_routing_reward_updates_before = restored_diagnostic_context["episode_routing_reward_updates_before"]
+                episode_routing_slots_executed_before = restored_diagnostic_context["episode_routing_slots_executed_before"]
+                episode_routing_training_diagnostics = restored_diagnostic_context["episode_routing_training_diagnostics"]
+                episode_snapshots = restored_diagnostic_context["episode_snapshots"]
+                episode_warmup_random_action_intervals = restored_diagnostic_context["episode_warmup_random_action_intervals"]
+                episode_weighted_delay_cost = restored_diagnostic_context["episode_weighted_delay_cost"]
+                evaluation_observation_transition_index = restored_diagnostic_context["evaluation_observation_transition_index"]
+                expected_next_movement_mask = restored_diagnostic_context["expected_next_movement_mask"]
+                expected_next_movement_state = restored_diagnostic_context["expected_next_movement_state"]
+                first_discovery_time_by_roi_s = restored_diagnostic_context["first_discovery_time_by_roi_s"]
+                latest_active_links = restored_diagnostic_context["latest_active_links"]
+                movement_lifecycle = restored_diagnostic_context["movement_lifecycle"]
+                packet_engine = restored_diagnostic_context["packet_engine"]
+                pending_routing_transitions = restored_diagnostic_context["pending_routing_transitions"]
+                pending_snapshot_times = restored_diagnostic_context["pending_snapshot_times"]
+                potential_component_stats = restored_diagnostic_context["potential_component_stats"]
+                proposal_batches = restored_diagnostic_context["proposal_batches"]
+                resolved_episode_rates = restored_diagnostic_context["resolved_episode_rates"]
+                rng_streams = restored_diagnostic_context["rng_streams"]
+                routing_lifecycle = restored_diagnostic_context["routing_lifecycle"]
+                routing_slots_executed = restored_diagnostic_context["routing_slots_executed"]
+                routing_transition_ledger = restored_diagnostic_context["routing_transition_ledger"]
+                scenario_entry = restored_diagnostic_context["scenario_entry"]
+                scenario_id = restored_diagnostic_context["scenario_id"]
+                scenario_rates = restored_diagnostic_context["scenario_rates"]
+                terminal_joint_transitions = restored_diagnostic_context["terminal_joint_transitions"]
+                total_joint_transitions = restored_diagnostic_context["total_joint_transitions"]
+                trajectory_history = restored_diagnostic_context["trajectory_history"]
+                violation_stats = restored_diagnostic_context["violation_stats"]
+                diagnostic_start_interval = int(restored_diagnostic_context["interval"])
+
+        for interval in range(diagnostic_start_interval, config.episode_seconds):
             if env.channel.movement_interval_index != interval:
                 raise AssertionError(
                     "movement decision does not reuse its boundary-prepared channel state"
                 )
 
+            rate_interval_steps = [] if rate_mode else None
             backlog_before = _active_backlog(packet_engine)
             try:
                 physical_state = get_global_movement_state(
@@ -4217,9 +4672,20 @@ def train(
                     "movement",
                 )
                 current_movement_mask = movement_mask_from_state(physical_state)
+                # VERIFICATION-ONLY (P3): pre-action potential Phi(s) under the current assignment.
+                verify_phi_pre = (
+                    _verify_pbrs_potential_from_parts(movement_constraint_penalties(env))
+                    if os.environ.get("UAV_VERIFY_PBRS") == "1"
+                    else None
+                )
+                diagnostic_roles = (
+                    role_names(physical_state, env.num_UAV)
+                    if episode_movement_diagnostics is not None else None
+                )
                 current_auxiliary_snapshot = (
                     capture_replay_snapshot(env, packet_engine, float(interval))
                     if (not evaluation and method_spec.learns_movement)
+                    or config.record_movement_diagnostics
                     or transition_observer is not None
                     or method_spec.llm_enabled
                     or method_spec.potential_enabled
@@ -4250,6 +4716,10 @@ def train(
                     )
                 else:
                     state = original_state
+                if rate_mode:
+                    state = append_movement_context(state, episode_rate_ledger.V,
+                        episode_rate_ledger.N, episode_mu_delay * config.episode_rate_K_move,
+                        episode_lambda, rate_scales)
                 current_potential_components = None
                 if potential_runtime is not None:
                     current_potential_components = potential_runtime.evaluate(
@@ -4278,9 +4748,16 @@ def train(
                 expected_next_movement_state = None
                 expected_next_movement_mask = None
 
+            if diagnostic_controller is not None:
+                diagnostic_controller.observe_boundary(locals())
+
             movement_action_diagnostics = None
             behavior_noise = None
-            if method_spec.agent == "random":
+            if diagnostic_controller is not None:
+                raw_joint_action = diagnostic_controller.select_action(locals())
+                action_source = diagnostic_controller.action_source
+                environment_actor_calls += int(diagnostic_controller.actor_used)
+            elif method_spec.agent == "random":
                 action_source = "random_method"
                 raw_joint_action = sample_random_joint_action(
                     JOINT_ACTION_DIM,
@@ -4290,22 +4767,43 @@ def train(
                         else "random_movement"
                     ),
                 )
+            elif evaluation and os.environ.get("UAV_VERIFY_EVAL_RANDOM_MOVEMENT") == "1":
+                # VERIFICATION-ONLY: checkpoint routing with warmup-style
+                # uniform random movement, to isolate the movement policy.
+                action_source = "verify_uniform_random_movement"
+                raw_joint_action = rng_streams.numpy(
+                    "evaluation_random_movement"
+                ).uniform(-1.0, 1.0, size=JOINT_ACTION_DIM).astype(np.float32)
+            elif evaluation and os.environ.get("UAV_VERIFY_EVAL_HEURISTIC_MOVEMENT") in ("goto", "hover"):
+                # VERIFICATION-ONLY: checkpoint routing with rule-based movement.
+                heuristic_mode = os.environ["UAV_VERIFY_EVAL_HEURISTIC_MOVEMENT"]
+                action_source = f"verify_heuristic_{heuristic_mode}_movement"
+                raw_joint_action = _verify_heuristic_joint_action(
+                    env, current_movement_mask, heuristic_mode
+                )
             elif evaluation:
                 action_source = (
                     "evaluation_policy_with_sampling_noise"
                     if sampling_mode
                     else "evaluation_deterministic_policy"
                 )
-                raw_joint_action = movement_agent.select_action(
-                    state,
-                    add_noise=sampling_mode,
-                    noise_std=(float(sampling_noise_std) if sampling_mode else 0.0),
-                )
+                if (episode_movement_diagnostics is not None or episode_height_control_summary is not None) and method_spec.agent == "td3":
+                    raw_joint_action, movement_action_diagnostics = movement_agent.select_action(
+                        state, add_noise=sampling_mode,
+                        noise_std=(float(sampling_noise_std) if sampling_mode else 0.0),
+                        return_diagnostics=True,
+                    )
+                else:
+                    raw_joint_action = movement_agent.select_action(
+                        state,
+                        add_noise=sampling_mode,
+                        noise_std=(float(sampling_noise_std) if sampling_mode else 0.0),
+                    )
                 if sampling_mode:
                     td3_noise_log.append(float(sampling_noise_std))
                 environment_actor_calls += 1
             elif _uses_warmup_random_action(
-                total_joint_transitions, config.warmup_joint_transitions
+                total_joint_transitions, movement_timing["movement_behavior_start_steps"]
             ):
                 action_source = "warmup_random"
                 episode_warmup_random_action_intervals += 1
@@ -4315,7 +4813,7 @@ def train(
             else:
                 action_source = "actor_plus_gaussian_exploration"
                 behavior_noise = movement_behavior_noise(
-                    total_joint_transitions - config.warmup_joint_transitions,
+                    total_joint_transitions - movement_timing["movement_behavior_start_steps"],
                     td3_schedule_decay,
                 )
                 if llm_explorer is not None:
@@ -4391,15 +4889,52 @@ def train(
                             )
                         )
                 else:
-                    raw_joint_action = movement_agent.select_action(
-                        state, add_noise=True, noise_std=behavior_noise
-                    )
+                    if (episode_movement_diagnostics is not None or episode_height_control_summary is not None) and method_spec.agent == "td3":
+                        raw_joint_action, movement_action_diagnostics = movement_agent.select_action(
+                            state, add_noise=True, noise_std=behavior_noise,
+                            return_diagnostics=True,
+                        )
+                    else:
+                        raw_joint_action = movement_agent.select_action(
+                            state, add_noise=True, noise_std=behavior_noise
+                        )
                 td3_noise_log.append(behavior_noise)
                 episode_behavior_noise_values.append(float(behavior_noise))
                 environment_actor_calls += 1
+            if not evaluation and method_spec.learns_movement:
+                movement_lifecycle.observe_control(
+                    total_joint_transitions, episode, interval,
+                    "random" if action_source == "warmup_random" else "actor",
+                    active_uav_count=int(np.count_nonzero(current_movement_mask)),
+                )
             projected_action = project_joint_action(
                 raw_joint_action, movement_mask=current_movement_mask
             )
+            # This policy-to-command conversion is intentionally NOT a replay
+            # canonicalizer: it occurs once per one-second held action only.
+            if episode_height_control_summary is not None:
+                height_policy_parameter = projected_action.copy()
+                height_positions = np.asarray(
+                    [env.uav_dict[uid].z_u for uid in range(env.num_UAV)], dtype=np.float64
+                )
+                height_lowers = np.asarray(
+                    [env.uav_dict[uid].min_AGL for uid in range(env.num_UAV)], dtype=np.float64
+                )
+                height_uppers = np.asarray(
+                    [env.uav_dict[uid].max_AGL for uid in range(env.num_UAV)], dtype=np.float64
+                )
+                projected_action = policy_to_feasible_command(
+                    projected_action, movement_mask=current_movement_mask,
+                    heights=height_positions, lower_bounds=height_lowers,
+                    upper_bounds=height_uppers, command_seconds=MOVEMENT_INTERVAL_SECONDS,
+                    variant=config.movement_control_variant,
+                )
+                episode_height_control_summary.observe_command(
+                    policy_parameter=height_policy_parameter, feasible_command=projected_action,
+                    movement_mask=current_movement_mask, heights=height_positions,
+                    lower_bounds=height_lowers, upper_bounds=height_uppers,
+                    action_source=action_source, actor_diagnostics=movement_action_diagnostics,
+                )
             # Replay stores the final normalized policy command, not a value
             # reconstructed from the physical displacement after constraints.
             # Keep a detached copy before decoding or environment execution.
@@ -4529,6 +5064,11 @@ def train(
                         "silent gateway clipping is forbidden"
                     )
                 proposal_batches += 1
+                if episode_movement_diagnostics is not None:
+                    episode_movement_diagnostics.observe_substep(
+                        diagnostic_roles, velocity_commands, proposals,
+                        config.routing_slot_seconds,
+                    )
                 substep_energies = apply_joint_movement_proposals(
                     env,
                     proposals,
@@ -4623,6 +5163,10 @@ def train(
                     traffic_rate_overrides=resolved_episode_rates,
                     pending_routing_transitions=pending_routing_transitions,
                     routing_transition_ledger=routing_transition_ledger,
+                    episode_rate_ledger=episode_rate_ledger,
+                    rate_context_scales=rate_scales,
+                    episode_rate_steps=rate_interval_steps,
+                    routing_execution_summary=routing_execution_summary,
                     routing_q_score_accumulator=routing_q_score_accumulator,
                     routing_q_score_context=(
                         {
@@ -4751,6 +5295,10 @@ def train(
                 )
                 llm_explorer.record_movement(movement_explorer_record)
             interval_energy = float(interval_energies.sum())
+            if episode_height_control_summary is not None:
+                episode_height_control_summary.observe_execution(
+                    [env.uav_dict[uid].z_u for uid in range(env.num_UAV)]
+                )
             discovery_time_seconds = float(interval + 1)
             for gt in env.gts:
                 gt_id = int(gt.id)
@@ -4767,6 +5315,34 @@ def train(
 
             interval_delivered_mbits = interval_delivered_bits / 1e6
             backlog_after = _active_backlog(packet_engine)
+            if episode_movement_diagnostics is not None:
+                episode_movement_diagnostics.observe_interval(
+                    completed_before=(evaluation_observation_transition_index if evaluation else total_joint_transitions), interval=interval,
+                    roles=diagnostic_roles, mask=current_movement_mask,
+                    raw_actor=(movement_action_diagnostics["actor_action"]
+                               if movement_action_diagnostics is not None else None),
+                    command=replay_policy_command_action, velocity=velocity_commands,
+                    behavior_source=action_source,
+                    initial=interval_initial_positions,
+                    final=np.asarray([env.uav_dict[uid].get_position() for uid in range(env.num_UAV)]),
+                    snapshot=current_auxiliary_snapshot,
+                )
+                if method_spec.agent == "td3" and interval % 100 == 0 and bool(current_movement_mask.any()):
+                    from movement_action_encoding import probe_heading_seam
+                    moving_candidates = np.flatnonzero(
+                        current_movement_mask & (replay_policy_command_action.reshape(-1, 3)[:, 0] > -.5)
+                    )
+                    probe_uid = int(moving_candidates[0] if len(moving_candidates) else np.flatnonzero(current_movement_mask)[0])
+                    probe_device = next(movement_agent.critic_1.parameters()).device
+                    probe_state = torch.as_tensor(state.reshape(1, -1), dtype=torch.float32, device=probe_device)
+                    probe_action = torch.as_tensor(replay_policy_command_action.reshape(1, -1), dtype=torch.float32, device=probe_device)
+                    episode_movement_diagnostics.q_probes.append({
+                        "interval": interval, "uav_id": probe_uid,
+                        "commanded_horizontal_speed_mps": float(5 * (replay_policy_command_action.reshape(-1, 3)[probe_uid, 0] + 1)),
+                        "interpretation": "representation/Q continuity probe; not proof of accurate Q or improved control",
+                        "critic_1": probe_heading_seam(movement_agent.critic_1, probe_state, probe_action, uav_indices=probe_uid),
+                        "critic_2": probe_heading_seam(movement_agent.critic_2, probe_state, probe_action, uav_indices=probe_uid),
+                    })
             done = interval == config.episode_seconds - 1
             deadline_window_counts = packet_engine.deadline_window_qos_counts(
                 float(interval), float(interval + 1)
@@ -4777,10 +5353,29 @@ def train(
             interval_deadline_violated = int(
                 deadline_window_counts["violated_packets"]
             )
+            # VERIFICATION-ONLY (P2): per-UAV delivered-bit and violation shares for this interval.
+            verify_attrib_parts = None
+            if (
+                os.environ.get("UAV_VERIFY_FACTORED_ATTRIB") == "1"
+                and getattr(packet_engine, "_verify_attrib", False)
+            ):
+                verify_sr_to_com = {
+                    int(sr.id): packet_engine.assigned_com_uav(env, int(sr.id))
+                    for sr in env.SR_teams
+                }
+                verify_attrib_parts = packet_engine.verify_take_interval_attribution(
+                    interval + 1, verify_sr_to_com
+                )
             interval_normalized_delay_cost = (
                 interval_deadline_violated
                 / float(td3_delay_cost_state.cost_scale_packets)
             )
+            rate_interval = aggregate_interval(rate_interval_steps) if rate_mode else None
+            if rate_mode:
+                if (rate_interval.post_V-rate_interval.pre_V, rate_interval.post_N-rate_interval.pre_N) != (interval_deadline_violated, interval_deadline_eligible):
+                    raise AssertionError("slot/interval raw deadline-window counts do not conserve")
+                interval_normalized_delay_cost = config.episode_rate_K_move * rate_interval.signed_c
+                episode_rate_interval_total += rate_interval.signed_c
             interval_weighted_delay_cost = (
                 episode_mu_delay * interval_normalized_delay_cost
                 if td3_delay_cost_state.enabled
@@ -4790,6 +5385,7 @@ def train(
             episode_deadline_violated_count += interval_deadline_violated
             episode_normalized_delay_cost += interval_normalized_delay_cost
             episode_weighted_delay_cost += interval_weighted_delay_cost
+            env._verify_packet_engine = packet_engine  # VERIFICATION (P7): generated-bits source
             env.record_reassignment_performance_interval(
                 start_time_seconds=float(interval),
                 end_time_seconds=float(interval + 1),
@@ -4882,6 +5478,10 @@ def train(
                 )
             else:
                 next_state = original_next_state
+            if rate_mode:
+                next_state = append_movement_context(next_state, episode_rate_ledger.V,
+                    episode_rate_ledger.N, episode_mu_delay * config.episode_rate_K_move,
+                    episode_lambda, rate_scales)
             potential_record = None
             potential_shaping = 0.0
             if potential_runtime is not None:
@@ -4946,7 +5546,36 @@ def train(
                         potential_shaping if method_spec.potential_enabled else None
                     ),
                     deadline_eligible_count=interval_deadline_eligible,
+                    **(dict(rate_signed_cost=rate_interval.signed_c,
+                            rate_pre_V=rate_interval.pre_V, rate_pre_N=rate_interval.pre_N,
+                            rate_post_V=rate_interval.post_V, rate_post_N=rate_interval.post_N)
+                       if rate_mode else {}),
                     deadline_violated_count=interval_deadline_violated,
+                    # VERIFICATION-ONLY factored prototype: per-UAV local parts.
+                    # FOV useful-bit rate = 5 pkt/s * 31600 bit * coverage*clip(I) (Mbit/s).
+                    **(dict(
+                        verify_local_bits=(5.0 * 31600.0 / 1e6)
+                        * np.asarray(constraint_penalties["verify_fov_utility_by_uav"]),
+                        verify_local_com_pen=np.asarray(constraint_penalties["verify_com_penalty_by_uav"]),
+                        verify_local_energy=np.asarray(interval_energies, dtype=np.float64),
+                    ) if os.environ.get("UAV_VERIFY_FACTORED") == "1" and verify_attrib_parts is None else {}),
+                    # P2: exact decomposition of the team reward into per-UAV shares.
+                    **(dict(
+                        verify_local_bits=np.asarray(verify_attrib_parts[0], dtype=np.float64) / 1e6,
+                        # P7 (UAV_VERIFY_NO_PENALTY=1): C9 / COM-range penalty shares removed from r_i.
+                        verify_local_com_pen=(
+                            0.0 if os.environ.get("UAV_VERIFY_NO_PENALTY") == "1" else 1.0
+                        ) * np.asarray(constraint_penalties["verify_penalty_share_by_uav"])
+                        # Direct connectivity penalty (UAV_VERIFY_CONN_PENALTY=1) is kept even with NO_PENALTY.
+                        + np.asarray(constraint_penalties.get("verify_conn_penalty_share_by_uav", 0.0)),
+                        verify_local_energy=np.asarray(interval_energies, dtype=np.float64),
+                        verify_local_viol=np.asarray(verify_attrib_parts[1], dtype=np.float64),
+                    ) if os.environ.get("UAV_VERIFY_FACTORED") == "1" and verify_attrib_parts is not None else {}),
+                    # P3: potentials for potential-based shaping (applied in the factored update).
+                    **(dict(
+                        verify_phi_pre=verify_phi_pre,
+                        verify_phi_post=_verify_pbrs_potential_from_parts(constraint_penalties),
+                    ) if verify_phi_pre is not None else {}),
                 )
             global_transition_index = (
                 evaluation_observation_transition_index
@@ -4967,6 +5596,8 @@ def train(
                 c10_penalty_enabled=method_spec.c10_penalty_enabled,
                 ratio_objective_reward=ratio_objective_reward,
                 td3_delay_cost_enabled=td3_delay_cost_state.enabled,
+                rate_signed_cost=(rate_interval.signed_c if rate_mode else None),
+                episode_rate_K=config.episode_rate_K_move,
                 deadline_violated_count=interval_deadline_violated,
                 mu_delay=episode_mu_delay,
                 delay_cost_scale_packets=(
@@ -5008,10 +5639,15 @@ def train(
                 + applied_penalty
                 + interval_weighted_delay_cost
             )
-            if reward_step_record_sink is not None:
+            if reward_step_record_sink is not None and (not rate_mode or
+                    (episode + 1 in config.episode_rate_diagnostic_episodes and interval < config.episode_rate_diagnostic_max_records)):
                 reward_step_record_sink(
                     {
                         "schema_version": REWARD_STEP_RECORD_SCHEMA_VERSION,
+                        **(dict(delay_constraint_mode="episode_rate_global",
+                                rate_interval=rate_interval.as_dict(),
+                                episode_rate_K_move=config.episode_rate_K_move)
+                           if rate_mode else {}),
                         "episode": int(episode),
                         "episode_index": int(episode),
                         "scenario_id": str(scenario_id),
@@ -5218,10 +5854,23 @@ def train(
                 )
             )
             episode_applied_constraint_penalty_sum += float(applied_penalty)
+            if diagnostic_controller is not None:
+                diagnostic_controller.observe_step(locals())
             if transition_observer is not None:
                 transition_observer(
                     {
                         "state": state.copy(),
+                        "action_source": str(action_source),
+                        **(
+                            {
+                                "movement_control_variant": config.movement_control_variant,
+                                "policy_parameter_action": height_policy_parameter.copy(),
+                                "policy_heights_m": height_positions.copy(),
+                                "policy_height_bounds_m": np.column_stack((height_lowers, height_uppers)),
+                                "feasible_command": replay_policy_command_action.copy(),
+                            }
+                            if episode_height_control_summary is not None else {}
+                        ),
                         # Legacy observer name retained as an alias for the final
                         # command; new consumers should use the explicit key.
                         "projected_joint_action": replay_policy_command_action.copy(),
@@ -5361,7 +6010,7 @@ def train(
             if (
                 not evaluation
                 and method_spec.learns_movement
-                and total_joint_transitions >= config.warmup_joint_transitions
+                and total_joint_transitions >= movement_timing["movement_critic_start_steps"]
                 and joint_replay.size >= config.batch_size
             ):
                 update_kwargs = {}
@@ -5376,6 +6025,7 @@ def train(
                     )
                 if method_spec.agent == "td3":
                     update_kwargs.update(
+                        actor_enabled=(total_joint_transitions >= movement_timing["movement_actor_start_steps"]),
                         td3_delay_cost_enabled=td3_delay_cost_state.enabled,
                         mu_delay=episode_mu_delay,
                         delay_cost_scale_packets=(
@@ -5394,10 +6044,16 @@ def train(
                     c10_penalty_enabled=method_spec.c10_penalty_enabled,
                     **update_kwargs,
                 )
+                if episode_height_control_summary is not None:
+                    episode_height_control_summary.observe_update(
+                        movement_agent.last_joint_update
+                    )
                 if rnd_explorer is not None:
                     episode_rnd_predictor_losses.extend(
                         rnd_explorer.train_pending()
                     )
+            if not evaluation and method_spec.learns_movement:
+                movement_lifecycle.observe_update(total_joint_transitions, episode, interval, movement_agent)
 
         if pending_routing_transitions:
             raise AssertionError("terminal routing transitions remained pending")
@@ -5419,7 +6075,7 @@ def train(
             packet_engine.delay_diagnostic_observer = None
         if routing_loop_diagnostics is not None:
             routing_loop_diagnostics.end_episode(packet_engine.packet_outcomes)
-        if not evaluation and method_spec.learns_routing:
+        if not evaluation and method_spec.learns_routing and routing_transition_ledger is not None:
             if method_spec.routing == "safe_ddqn":
                 for outcome in packet_engine.packet_outcomes[terminal_outcome_start:]:
                     if bool(outcome.get("qos_eligible", False)):
@@ -5473,6 +6129,15 @@ def train(
         episode_routing_immediate_cost_sum = float(
             packet_engine.routing_immediate_cost_sum
         )
+        if rate_mode:
+            if (episode_rate_ledger.V, episode_rate_ledger.N) != (int(episode_system_violation_count), int(episode_system_eligible_packet_count)):
+                raise AssertionError("slot ledger does not conserve canonical system V/N")
+            if not episode_rate_ledger.terminal or pending_routing_transitions:
+                raise AssertionError("global slot cost chain did not close at true episode terminal")
+            expected_cost = (episode_rate_ledger.V / episode_rate_ledger.N - .05) if episode_rate_ledger.N else 0.0
+            if not np.isclose(episode_rate_ledger.signed_cost_sum, expected_cost, atol=1e-10, rtol=0) or not np.isclose(episode_rate_interval_total, expected_cost, atol=1e-10, rtol=0):
+                raise AssertionError("global slot / movement costs do not telescope")
+            episode_routing_immediate_cost_sum = config.episode_rate_K_route * episode_rate_ledger.signed_cost_sum
         episode_violation_probability = (
             episode_system_violation_count
             / float(episode_system_eligible_packet_count)
@@ -5505,10 +6170,18 @@ def train(
             )
         mu_delay_after_episode = float(episode_mu_delay)
         if not evaluation:
-            mu_delay_after_episode = td3_delay_cost_state.update_after_episode(
-                episode_system_violation_count,
-                episode_system_eligible_packet_count,
-            )
+            if getattr(packet_engine, "_verify_viol_bits_mode", False):
+                # VERIFICATION-ONLY (P6): movement dual on the bit-weighted violation probability.
+                verify_totals = packet_engine.verify_episode_totals
+                mu_delay_after_episode = td3_delay_cost_state.update_after_episode(
+                    int(round(verify_totals["violated_bits"])),
+                    int(round(verify_totals["eligible_bits"])),
+                )
+            else:
+                mu_delay_after_episode = td3_delay_cost_state.update_after_episode(
+                    episode_system_violation_count,
+                    episode_system_eligible_packet_count,
+                )
         else:
             td3_delay_cost_state.last_update_status = "checkpoint_frozen"
         mu_delay_used_log.append(float(episode_mu_delay))
@@ -5607,7 +6280,9 @@ def train(
             atol=1e-9,
         ):
             raise AssertionError("timely-goodput alias diverged from useful bits")
-        episode_routing_delivery_reward = total_all_useful_bits / 10_000.0
+        # VERIFICATION: use the configured unit (P7 may set Mbit) instead of a hard-coded 10,000.
+        from experiment_config import ROUTING_REWARD_BITS_PER_UNIT as _routing_bits_per_unit
+        episode_routing_delivery_reward = total_all_useful_bits / float(_routing_bits_per_unit)
         episode_routing_progress_reward = float(
             packet_engine.routing_progress_reward_total
         )
@@ -5631,6 +6306,35 @@ def train(
             routing_mode=config.routing_mode,
         )
         routing_training_diagnostic_summary = None
+        if episode_movement_diagnostics is not None:
+            diagnostic_payload = episode_movement_diagnostics.finish(
+                energy=episode_energy,
+                complete_mbits=total_all_useful_bits / 1e6,
+                eligible=episode_system_eligible_packet_count,
+                violated=episode_system_violation_count,
+                lifecycle=movement_lifecycle.state_dict(),
+            )
+            movement_diagnostic_summaries.append(diagnostic_payload["summary"])
+            diagnostic_path = write_episode_observation(
+                config.run_directory, "movement_diagnostics", episode + 1,
+                diagnostic_payload["summary"], diagnostic_payload["rows"],
+            )
+            if diagnostic_path:
+                movement_diagnostic_paths.append(diagnostic_path)
+        if routing_cost_audit_collector is not None:
+            audit_payload = routing_cost_audit_collector.finish_episode()
+            audit_payload["summary"]["learning_costs_observed"] = routing_transition_ledger is not None
+            audit_payload["summary"]["operation"] = "evaluation_without_training_cost_ledger" if evaluation else "training"
+            routing_cost_audit_summaries.append(audit_payload["summary"])
+            write_episode_observation(
+                config.run_directory, "routing_cost_audit", episode + 1,
+                audit_payload["summary"], audit_payload["packets"],
+            )
+        if not evaluation:
+            write_episode_observation(
+                config.run_directory, "movement_training_lifecycle", episode + 1,
+                movement_lifecycle.state_dict(),
+            )
         if episode_routing_training_diagnostics is not None:
             routing_replay_transitions_added = int(
                 routing_replay.total_added
@@ -5723,7 +6427,7 @@ def train(
                     ),
                     episode_complete_useful_bits=total_all_useful_bits,
                     reward_bits_conservation_error=float(
-                        episode_routing_delivery_reward * 10_000.0
+                        episode_routing_delivery_reward * float(_routing_bits_per_unit)
                         - total_all_useful_bits
                     ),
                 )
@@ -5799,6 +6503,40 @@ def train(
             dual_task_service_diagnostics.extend(dual_episode_rows)
         episode_metrics.append(
             {
+                **(dict(routing_execution_summary=routing_execution_summary.summary())
+                   if routing_execution_summary is not None else {}),
+                **(dict(delay_constraint_mode="episode_rate_global",
+                    episode_rate_global=dict(
+                        routing_control_contract="legacy-preselection-held-slot-v1",
+                        schema="episode-rate-global-v1", ledger=episode_rate_ledger.state_dict(),
+                        included_in_episode_mean=bool(episode_system_eligible_packet_count),
+                        K_move=config.episode_rate_K_move, K_route=config.episode_rate_K_route,
+                        mu_used=episode_mu_delay, mu_after=mu_delay_after_episode,
+                        lambda_cost_used=episode_lambda_cost, lambda_cost_after=lambda_cost_after_episode,
+                        eta_move=config.episode_rate_eta_move, eta_route=config.episode_rate_eta_route,
+                        effective_mu_used=config.episode_rate_K_move*episode_mu_delay,
+                        effective_mu_after=config.episode_rate_K_move*mu_delay_after_episode,
+                        effective_mu_update=config.episode_rate_K_move*(mu_delay_after_episode-episode_mu_delay),
+                        effective_lambda_used=config.episode_rate_K_route*episode_lambda_cost,
+                        effective_lambda_after=config.episode_rate_K_route*lambda_cost_after_episode,
+                        effective_lambda_update=config.episode_rate_K_route*(lambda_cost_after_episode-episode_lambda_cost),
+                        movement_raw_cost_sum=episode_rate_interval_total,
+                        routing_raw_cost_sum=episode_rate_ledger.signed_cost_sum,
+                        legacy_packet_count_cost_active=False,
+                        movement_cost_formula="K_move*sum(delta cumulative DVP - terminal target)",
+                        routing_cost_formula="K_route*(delta cumulative DVP - terminal target)",
+                        movement_weighted_cost_sum=episode_weighted_delay_cost,
+                        routing_scaled_cost_sum=episode_routing_immediate_cost_sum,
+                        routing_team_sender_count=env.num_UAV,
+                        routing_reward_scope="global_slot_team_complete_useful_bits_div10000",
+                        routing_gamma=1.0, movement_gamma=1.0,
+                        context=context_metadata(rate_scales),
+                        critic_summary=dict(movement_updates=movement_agent.num_critic_update_iteration,
+                            actor_updates=movement_agent.num_actor_update_iteration,
+                            routing_updates=ddqn.num_training,
+                            routing_reward_loss_tail=list(ddqn.loss_log)[-32:],
+                            routing_cost_loss_tail=list(ddqn.cost_loss_log)[-32:])))
+                   if rate_mode else {}),
                 **routing_mode_metadata(config.routing_mode),
                 "method_id": method_spec.method_id,
                 "delay_diagnostics_enabled": bool(collect_delay_diagnostics),
@@ -6501,6 +7239,21 @@ def train(
                     ),
                 },
             )
+        if episode_height_control_summary is not None:
+            control_summary = episode_height_control_summary.finish()
+            episode_metrics[-1]["movement_control_summary"] = control_summary
+            if not evaluation:
+                persist_height_control_summary(
+                    config.run_directory, episode + 1, scenario_id, control_summary
+                )
+        if rate_mode:
+            # Keep per-episode summaries bounded independently of packet count.
+            # The environment's within-episode bookkeeping is left intact.
+            for key in ("task_assignment_history", "performance_interval_history",
+                        "performance_reassignment_history", "com_reassignment_history",
+                        "sr_movement_events", "sr_direct_state_history",
+                        "dual_task_service_diagnostics"):
+                episode_metrics[-1].pop(key, None)
         if episode_observer is not None:
             episode_observer(
                 {
@@ -6593,6 +7346,41 @@ def train(
             if method_spec.uses_dinkelbach
             else "dinkelbach=disabled"
         )
+        if getattr(packet_engine, "_verify_attrib", False):
+            totals = packet_engine.verify_episode_totals
+            bits_total = totals["bits_attributed"] + totals["bits_unattributed"]
+            viol_total = totals["viol_attributed"] + totals["viol_unattributed"]
+            print(
+                f"[verify-attrib] episode={episode + 1} attributed_bits_frac="
+                f"{totals['bits_attributed'] / max(bits_total, 1e-9):.4f} "
+                f"attributed_viol_frac={totals['viol_attributed'] / max(viol_total, 1):.4f} "
+                f"attributed_bits_mbit={totals['bits_attributed'] / 1e6:.3f} "
+                f"team_delivered_mbit={episode_delivered_mbits:.3f} "
+                f"attributed_viol={totals['viol_attributed']} team_violated={episode_deadline_violated_count} "
+                f"bit_dvp={totals['violated_bits'] / max(totals['eligible_bits'], 1e-9):.4f}"
+            )
+        # VERIFICATION-ONLY: dump factored local-reward replay fields every 50 episodes
+        # (aligned with the full checkpoint's joint replay of the same episode).
+        if (
+            os.environ.get("UAV_VERIFY_FACTORED") == "1"
+            and not evaluation
+            and config.run_directory is not None
+            and (episode + 1) % int(os.environ.get("UAV_VERIFY_DUMP_EVERY", "50")) == 0
+            and getattr(joint_replay, "verify_factored", False)
+        ):
+            np.savez_compressed(
+                Path(config.run_directory) / f"verify_factored_local_ep{episode + 1:04d}.npz",
+                local_bits=joint_replay.verify_local_bits[: joint_replay.size],
+                local_com_pen=joint_replay.verify_local_com_pen[: joint_replay.size],
+                local_energy=joint_replay.verify_local_energy[: joint_replay.size],
+                local_viol=joint_replay.verify_local_viol[: joint_replay.size],
+                phi_pre=joint_replay.verify_phi_pre[: joint_replay.size],
+                phi_post=joint_replay.verify_phi_post[: joint_replay.size],
+                mu_delay=np.asarray(float(td3_delay_cost_state.current_mu_delay)),
+                ptr=np.asarray(joint_replay.ptr),
+                total_added=np.asarray(joint_replay.total_added),
+                lambda_ee=np.asarray(lambda_ee),
+            )
         print(
             f"[Episode {episode + 1}] joint_transitions={config.episode_seconds} "
             f"reward={episode_reward:.6f} delivered={episode_delivered_mbits:.6f} Mbit "
@@ -6671,7 +7459,7 @@ def train(
                 ddqn=ddqn,
                 movement_state_dim=movement_state_dim,
                 joint_action_dim=JOINT_ACTION_DIM,
-                routing_state_dim=ROUTING_STATE_DIM,
+                routing_state_dim=routing_state_dim,
                 calibration=calibration,
                 experiment_metadata={
                     **experiment_identity,
@@ -6684,6 +7472,7 @@ def train(
                         else {"active": False, "update_count": 0}
                     ),
                     "td3_delay_cost_state": td3_delay_cost_state.metadata(),
+                    "movement_training_lifecycle": movement_lifecycle.state_dict(),
                     "formal_config": formal_config,
                 },
                 routing_lifecycle_state=(
@@ -6766,7 +7555,7 @@ def train(
                             "routing_epsilon_end",
                         )
                     },
-                    warmup_joint_transitions=config.warmup_joint_transitions,
+                    warmup_joint_transitions=movement_timing["movement_behavior_start_steps"],
                     training_history_rows=training_history_rows,
                     dinkelbach_active=method_spec.uses_dinkelbach,
                     named_rng_state=rng_streams.state_dict(),
@@ -6782,11 +7571,16 @@ def train(
                         if llm_explorer is not None
                         else None
                     ),
+                    movement_training_lifecycle=movement_lifecycle.state_dict(),
+                    episode_rate_global_state=(dict(ledger=episode_rate_ledger.state_dict(),
+                        routing_pending={}, movement_pending=None) if rate_mode else None),
+                    routing_cost_audit_state=(routing_cost_audit_collector.state_dict()
+                                              if routing_cost_audit_collector is not None else None),
                 ),
                 formal_config=formal_config,
                 movement_state_dim=movement_state_dim,
                 joint_action_dim=JOINT_ACTION_DIM,
-                routing_state_dim=ROUTING_STATE_DIM,
+                routing_state_dim=routing_state_dim,
                 calibration=calibration,
                 experiment_metadata={
                     **experiment_identity,
@@ -6799,6 +7593,7 @@ def train(
                         else {"active": False, "update_count": 0}
                     ),
                     "td3_delay_cost_state": td3_delay_cost_state.metadata(),
+                    "movement_training_lifecycle": movement_lifecycle.state_dict(),
                     "formal_config": formal_config,
                 },
                 keep_last=config.full_resume_keep_last,
@@ -6852,7 +7647,7 @@ def train(
             dinkelbach_state,
             {
                 "movement_post_warmup_transition_count": max(
-                    total_joint_transitions - config.warmup_joint_transitions,
+                    total_joint_transitions - movement_timing["movement_behavior_start_steps"],
                     0,
                 ),
                 "routing_lifecycle_state": (
@@ -6945,7 +7740,7 @@ def train(
         "joint_transitions": total_joint_transitions,
         "critic_updates": movement_agent.num_critic_update_iteration,
         "actor_updates": movement_agent.num_actor_update_iteration,
-        "routing_state_dim": ROUTING_STATE_DIM,
+        "routing_state_dim": routing_state_dim,
         "movement_state_dim": movement_state_dim,
         "original_movement_state_dim": MOVEMENT_STATE_DIM,
         "rnd": rnd_explorer.metadata() if rnd_explorer is not None else None,
@@ -6979,6 +7774,11 @@ def train(
         ),
         "potential_artifact_identity": copy.deepcopy(potential_identity),
         "joint_action_dim": JOINT_ACTION_DIM,
+        "movement_training_lifecycle": movement_lifecycle.state_dict(),
+        "movement_training_timing": movement_timing,
+        "movement_diagnostics": movement_diagnostic_summaries,
+        "movement_diagnostic_paths": movement_diagnostic_paths,
+        "routing_cost_audit_summaries": routing_cost_audit_summaries,
         "num_uav": NUM_UAV,
         "reserved_search_uav_ids": list(env.reserved_search_uav_ids),
         "search_release_time_seconds": env.search_release_time,
@@ -7072,7 +7872,7 @@ def train(
         ),
         "exploration_schedule_configuration": resolved_exploration,
         "movement_post_warmup_transition_count": max(
-            total_joint_transitions - config.warmup_joint_transitions, 0
+            total_joint_transitions - movement_timing["movement_behavior_start_steps"], 0
         ),
         "lambda_cost": (
             float(ddqn.lambda_cost)

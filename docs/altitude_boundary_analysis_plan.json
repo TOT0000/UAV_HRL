@@ -1,0 +1,54 @@
+{
+  "schema": "altitude-boundary-analysis-plan-v1",
+  "created_utc": "2026-12-09T20:17:08Z",
+  "frozen_before_candidate_results": true,
+  "contract": "UAV_HRL/docs/altitude_boundary_diagnosis_contract.md",
+  "contract_sha256": "4076f62b990cdd00e7f9976d6e799eed2e7c05c7c5f3c80f9ece4192fc747183",
+  "scene_ids": [0, 1, 2, 3, 4, 6],
+  "maximum_snapshots": 24,
+  "candidates_in_tie_break_order": ["actor", "zero", "inward_0p5_mps", "inward_1p0_mps"],
+  "reward_tie": "max(1e-6, 1e-8 * max(abs(Ra), abs(Rb)))",
+  "q1_tie": "max(1e-6, 1e-6 * max(abs(Qa), abs(Qb)))",
+  "ee_tie_mbit_per_j": 1e-9,
+  "gradient_descriptive_thresholds": {
+    "actor_output_saturated": "abs(raw_actor_vertical) > 0.99",
+    "small_tanh_derivative": "1 - raw_actor_vertical**2 <= 1e-6; separately report exact zero",
+    "local_gradient_numerical_zero_tolerance": 1e-8,
+    "scope": "descriptive local Q-gradient/parameter association, not an optimizer-step prediction or a practical effect-size threshold"
+  },
+  "primary_estimand": "For each speed/candidate separately: equal mean of scene means of snapshot-level candidate-minus-actor paired differences; reward uses tail only, episode EE/DVP use common prefix plus tail.",
+  "bootstrap": {
+    "seed": 2026121018,
+    "replicates": 4000,
+    "resampling_unit": "six predeclared source scenes, with replacement; retain all snapshots and candidate pairings inside sampled scenes",
+    "interval": "exploratory percentile 2.5/97.5; not a multi-training-seed or exact expected-Q confidence interval",
+    "missing": "do not impute absent or infeasible candidates; report eligible scenes/snapshots and invalid bootstrap replicates; a replicate with no eligible scene is undefined",
+    "same_resampling_indices_for_all_metrics_and_candidates": true
+  },
+  "primary_pair_classification_in_order": [
+    "tail reward improves and Q1 does not increase: empirical improvement not identified by critic; separate reversed Q and Q tie",
+    "tail reward and Q1 both improve but actor emitted outward baseline: actor did not produce this sampled Q-favored candidate",
+    "episode EE improves while tail reward worsens: reward/EE tradeoff; report all reward-component changes",
+    "tail reward is numerically tied: low return identifiability; retain separate EE and Q signs",
+    "no single-step native reward improvement: limited to this intervention, not proof of absence of a boundary trap"
+  ],
+  "secondary_flags": ["reward_EE_sign_conflict", "reward_tie", "Q1_tie", "episode_DVP_change", "actual_physical_alias_of_actor"],
+  "selection_metrics": "Within each state, choose among all feasible candidates by Q1; report numerical Q/return top sets, deterministic tie-break result and raw selection regret=max(empirical tail return)-selected empirical tail return. Accuracy denominators exclude return-uninformative states and separately report Q ties. Per-speed paired results are always retained; do not report only best speed.",
+  "representative_snapshots": "For each scene take its earliest selected time, then uid; no outcome-dependent selection",
+  "optional_target_policy_sensitivity": {
+    "subset": "earliest selected snapshot per source scene; at most six, not the lexicographic first six across all scenes",
+    "noise_seeds": [2026121019, 2026121020],
+    "execution_guard": "only if principal deterministic results have consistent direction and parent explicitly enables this already-budgeted optional phase",
+    "separate_from_main_population": true
+  },
+  "height_return_resolution": "Use measured first-step substeps when available. Otherwise distinguish first post-interval observed escape/return from exact crossing time; a final boundary position alone does not prove never escaped. One-second return timing is interval-censored.",
+  "required_figures": ["Q1 versus empirical full-terminal tail return", "paired native reward-component deltas by each candidate speed", "representative selected-UAV height traces for every scene", "same-state vertical Q1 curves with actual rollout points and local gradients"],
+  "population_audit": "At the recorded physical decision boundary: selected uid is policy-owned and actor-controlled, true z lies within original 1e-5 m boundary tolerance, actual raw actor vertical command points outward; exclude Search/Hover and do not widen sampling criteria.",
+  "interpretation_limits": [
+    "One-step intervention followed by deterministic online actor/router differs from lagged TD3 target actor, target smoothing and historical joint learning.",
+    "A single common future-event realization is an empirical return, not exact expectation Q.",
+    "A nonzero gradient does not establish a sufficient policy update; a distant higher Q does not establish the local gradient direction.",
+    "Gradients and return differences are associated diagnostics; tanh saturation alone is not identified as the unique historical cause.",
+    "An alias flag requires measured first-step and subsequent physical/reward/RNG equivalence; do not assume outward and zero commands are physically equivalent."
+  ]
+}
