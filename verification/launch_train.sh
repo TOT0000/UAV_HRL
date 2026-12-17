@@ -2,6 +2,8 @@
 # Verification training launcher (uses the isolated copy UAV_HRL_verify, never the original UAV_HRL).
 # usage: launch_train.sh NAME ABLATION(A|B) DELAY(on|off) GAMMA ANTISAT_ALL_BETA
 set -euo pipefail
+# Many tiny CPU tensor operations: extra threads only spin and slow everything down (results are identical).
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-1}
 NAME=$1; ABL=$2; DELAY=$3; GAMMA=$4; BETA=$5
 ROOT=/c/Users/admin/Desktop/112503003
 WIN_ROOT='C:/Users/admin/Desktop/112503003'
@@ -32,6 +34,7 @@ cat > "$OUT/verification_settings.json" <<JSON
   "UAV_VERIFY_ANTISAT_ALL_BETA": $BETA,
   "UAV_VERIFY_ANTISAT_ALL_LIMIT": 2.0,
   "UAV_VERIFY_C9_MODE": "${UAV_VERIFY_C9_MODE:-original}",
+  "UAV_VERIFY_C9_WEIGHT": "${UAV_VERIFY_C9_WEIGHT:-1.0}",
   "UAV_VERIFY_MU_MAX": "${UAV_VERIFY_MU_MAX:-none}",
   "UAV_VERIFY_MARL": "${UAV_VERIFY_MARL:-none}",
   "UAV_VERIFY_FACTORED": "${UAV_VERIFY_FACTORED:-0}",
@@ -56,6 +59,8 @@ cat > "$OUT/verification_settings.json" <<JSON
   "UAV_VERIFY_IDLE_AGENT": "${UAV_VERIFY_IDLE_AGENT:-0}",
   "UAV_VERIFY_NO_PENALTY": "${UAV_VERIFY_NO_PENALTY:-0}",
   "UAV_VERIFY_CONN_PENALTY": "${UAV_VERIFY_CONN_PENALTY:-0}",
+  "UAV_VERIFY_CONN_WEIGHT": "${UAV_VERIFY_CONN_WEIGHT:-2.0 (used only with CONN_PENALTY=shared)}",
+  "UAV_VERIFY_CONN_OBS": "${UAV_VERIFY_CONN_OBS:-0}",
   "UAV_VERIFY_DUAL_RELATIVE": "${UAV_VERIFY_DUAL_RELATIVE:-0}",
   "UAV_VERIFY_ROUTE_DUAL_RELATIVE": "${UAV_VERIFY_ROUTE_DUAL_RELATIVE:-follows DUAL_RELATIVE}",
   "UAV_VERIFY_ROUTE_TARGET": "${UAV_VERIFY_ROUTE_TARGET:-0.05 (formal)}",

@@ -26,6 +26,9 @@ bash verification/auto_eval_generic.sh <RUN_NAME> <EVAL_PREFIX> <env file> <LAST
 | P5C1e300_route1 | `p5c1_e300_route1_env.sh` | P5C1_explore300 + routing DVP target 1%, relative lambda update (eta 0.13, cap 3), routing reward in Mbit, cost scaled by b-bar |
 | P5C1e300_idle | `p5c1_e300_idle_env.sh` | P5C1_explore300 + idle UAVs controlled by the agent (UAV 0 stays at the GS) |
 | P5C1e300_idle_route1 | `p5c1_e300_idle_route1_env.sh` | idle + route1 combined |
+| **P5C1e300_idle_route1_c9util_conn** | `p5c1_e300_idle_route1_c9util_conn_env.sh` | **current best**: idle + route1 + quality-based C9 penalty (weight 1.0) + shared direct connectivity penalty (weight 2) + connectivity observation |
+| P5C1e300_idle_c9util | `p5c1_e300_idle_c9util_env.sh` | idle + quality-based C9 penalty, `1 - coverage * image quality` averaged over FOV UAVs (weight 1.0) |
+| P5C1e300_idle_route1_c9w05 | `p5c1_e300_idle_route1_c9w05_env.sh` | idle + route1 + quality-based C9 penalty with weight 0.5 |
 | P7_full | `p7_env.sh` | P7 package: degradation-triggered reassignment, no C9/COM penalty, relative dual updates on both layers, 1% targets |
 | P7_unified1 | `p7_env.sh` | same as P7_full but trained before the trigger-(b) fix; evaluated with `UAV_VERIFY_P7_NO_DELIVERY=1` |
 | P8_periodic | `p8_env.sh` | P7 with periodic reassignment instead of the P7 trigger |
@@ -42,16 +45,33 @@ Earlier runs (P1-P6, V*, W*, M1, I1) were launched with inline `export` lines, n
 
 | Run | Episodes averaged | EE | DVP |
 |---|---|---|---|
+| **P5C1e300_idle_route1_c9util_conn** | 260-300 | **302.5** | **0.61%** |
+| P5C1e300_idle_c9util | 260-300 | 288.8 | 1.67% |
+| P5C1e300_idle_route1_c9w05 | 260-300 | 279.6 | 1.67% |
 | P5C1e300_idle | 260-300 | 259.7 | 0.73% |
 | P5C1e300_route1 | 260-300 | 247.6 | 0.79% |
 | P5C1_explore300 | 260-300 | 240.2 | 1.05% |
+| P5C1e300_idle_route1 | 260-300 | 234.4 | 1.18% |
 | P10_explore300 | 260-300 | 225.9 | 1.97% |
 | P9_mucap9 | 110-150 | 221.8 | 1.39% |
 | P8_periodic | 110-150 | 214.0 | 1.30% |
 | P8_pen_pbrs | 110-150 | 210.2 | 1.91% |
 | P8_directpen | 110-150 | 180.0 | 1.46% |
 
+All results come from a single training seed (20260817).
+
+## Resuming and running detached
+
+- `launch_resume.sh <RUN_NAME> <env file> 0.95 0` resumes a run from its latest full checkpoint. Trim `train.log` to the
+  checkpoint episode first. The per-UAV local rewards are restored from `verify_factored_local_epNNNN.npz`; a missing or
+  mismatching dump aborts the resume.
+- `run_detached.py <LOG> <SCRIPT> [ARGS...]` starts a launcher outside the editor's process tree, so closing the editor
+  does not stop training.
+
 ## Analysis and plotting scripts
+
+- `c9util_compare.py "260 270 280 290 300" NEW_PREFIX OTHER_PREFIX...`: paired comparison averaged over model snapshots
+- `geom_eval.py`: noise-free flights that log FOV altitude, distance and sensing quality
 
 - `compare_groups.py`: snapshot-averaged EE/DVP and paired per-scenario comparisons between runs
 - `e2e_percentiles.py`, `hol_lock_breakdown.py`, `hop_analysis.py`, `delay_diag_analysis.py`: end-to-end delay and head-of-line stall analysis

@@ -22,7 +22,7 @@ def eval_dir(log_name):
         return None
     text = open(path, encoding="utf-8", errors="replace").read()
     match = re.findall(r'"evaluation_directory": "([^"]+)"', text)
-    return json.loads('"' + match[-1] + '"') if match else None
+    return json.loads('"' + match[-1] + '"').removeprefix("\\\\?\\") if match else None
 
 
 def load(directory):
