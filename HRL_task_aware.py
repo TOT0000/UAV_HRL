@@ -3056,6 +3056,36 @@ def _verify_heuristic_joint_action(env, movement_mask, mode):
     return action.reshape(-1)
 
 
+def _verify_restore_factored_local(joint_replay, checkpoint_dir, run_directory):
+    """VERIFICATION-ONLY (UAV_VERIFY_FACTORED=1): exact resume of the per-UAV local rewards.
+
+    The full checkpoint stores only the shared joint replay. The per-UAV arrays are dumped next to
+    it as verify_factored_local_epNNNN.npz; without them every restored transition would silently
+    train with zero local reward, so any missing or mismatching dump aborts the resume.
+    """
+    episode = int(Path(checkpoint_dir).name.split("_")[-1])
+    path = Path(run_directory) / f"verify_factored_local_ep{episode:04d}.npz"
+    if not path.is_file():
+        raise FileNotFoundError(f"factored resume needs the local-reward dump: {path}")
+    size = int(joint_replay.size)
+    with np.load(path, allow_pickle=False) as arrays:
+        for field in ("ptr", "total_added"):
+            if int(arrays[field]) != int(getattr(joint_replay, field)):
+                raise RuntimeError(f"local-reward dump {field} does not match the checkpoint: {path}")
+        names = ("local_bits", "local_com_pen", "local_energy", "local_viol", "phi_pre", "phi_post")
+        loaded = {name: np.asarray(arrays[name]) for name in names}
+    for name, values in loaded.items():
+        if values.shape != (size, NUM_UAV) or not np.isfinite(values).all():
+            raise RuntimeError(f"local-reward dump field {name} is invalid: {path}")
+    team_energy = joint_replay.total_mobility_energy[:size, 0]
+    if not np.allclose(loaded["local_energy"].sum(axis=1), team_energy, rtol=1e-4, atol=1e-2):
+        raise RuntimeError(f"local energy does not sum to the replay's team energy: {path}")
+    for name, values in loaded.items():
+        getattr(joint_replay, f"verify_{name}")[:size] = values
+    print(f"[verify-resume] restored per-UAV local rewards: episode={episode} transitions={size} "
+          f"from {path.name}", flush=True)
+
+
 def train(
     config=None,
     *,
@@ -4030,6 +4060,8 @@ def train(
             training_run_directory=config.run_directory,
             rnd_explorer=rnd_explorer,
         )
+        if getattr(joint_replay, "verify_factored", False):
+            _verify_restore_factored_local(joint_replay, config.resume_dir, config.run_directory)
         training_state = restored["training_state"]
         saved_movement_lifecycle = training_state.get("movement_training_lifecycle")
         if saved_movement_lifecycle is not None:

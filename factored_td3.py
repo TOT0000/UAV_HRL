@@ -29,7 +29,9 @@ from td3 import TD3, device
 
 NUM = 16
 K_NEIGH = 3
-OBS_DIM = LOCAL_MOVEMENT_DIM + 6 + 3 * K_NEIGH + 3
+# UAV_VERIFY_CONN_OBS=1 appends connectivity features computed from the same global state.
+CONN_OBS = os.environ.get("UAV_VERIFY_CONN_OBS") == "1"
+OBS_DIM = LOCAL_MOVEMENT_DIM + 6 + 3 * K_NEIGH + 3 + (10 if CONN_OBS else 0)
 ACT_FEAT = 4
 
 
@@ -49,7 +51,30 @@ def per_uav_obs(state):
     nd, ni = dist.topk(K_NEIGH, dim=-1, largest=False)
     nrel = torch.gather(diff, 2, ni.unsqueeze(-1).expand(-1, -1, -1, 2)).reshape(b, NUM, 2 * K_NEIGH)
     glob = state[:, -3:].unsqueeze(1).expand(b, NUM, 3)
-    return torch.cat([local, rel_fov, d_fov, rel_com, d_com, nrel, nd, glob], dim=-1)
+    parts = [local, rel_fov, d_fov, rel_com, d_com, nrel, nd, glob]
+    if CONN_OBS:
+        parts.append(connectivity_features(local))
+    return torch.cat(parts, dim=-1)
+
+
+def connectivity_inputs(local):
+    """Positions in metres (GS at the origin) and role masks recovered from the 17-d local blocks."""
+    from experiment_config import ENVIRONMENT_HEIGHT_M, ENVIRONMENT_WIDTH_M, UAV_MAX_ALTITUDE_M
+    low = 50.0
+    metres = torch.stack((local[..., 4] * float(ENVIRONMENT_WIDTH_M), local[..., 5] * float(ENVIRONMENT_HEIGHT_M),
+                          low + local[..., 6] * (float(UAV_MAX_ALTITUDE_M) - low)), dim=-1)
+    served = (local[..., 1] > 0.5) | (local[..., 2] > 0.5)
+    idle = (local[..., 3] > 0.5) & ~served
+    not_gateway = torch.ones_like(served)
+    not_gateway[..., 0] = False
+    return metres, served & not_gateway, idle & not_gateway, (served | idle) & not_gateway
+
+
+def connectivity_features(local):
+    from verify_connectivity import connectivity, observation
+    metres, holder, idle, movable = connectivity_inputs(local)
+    with torch.no_grad():
+        return observation(metres, connectivity(metres, holder, idle, movable))
 
 
 def action_features_from_joint(action):

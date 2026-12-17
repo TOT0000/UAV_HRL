@@ -2182,7 +2182,8 @@ def run_resume(args):
         movement_state_dim=movement_state_dim,
         joint_action_dim=JOINT_ACTION_DIM,
         routing_state_dim=ROUTING_STATE_DIM + (4 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0),
-        td3_gamma=1.0,
+        # VERIFICATION-ONLY: follow UAV_VERIFY_MOVEMENT_GAMMA (default 1.0).
+        td3_gamma=float(FORMAL_EXPERIMENT_DEFAULTS["movement_hyperparameters"]["gamma"]),
         ddqn_gamma=(1.0 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0.99),
         calibration=calibration,
         expected_experiment_metadata={
@@ -2209,7 +2210,8 @@ def run_resume(args):
         movement_state_dim=movement_state_dim,
         joint_action_dim=JOINT_ACTION_DIM,
         routing_state_dim=ROUTING_STATE_DIM + (4 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0),
-        td3_gamma=1.0,
+        # VERIFICATION-ONLY: follow UAV_VERIFY_MOVEMENT_GAMMA (default 1.0).
+        td3_gamma=float(FORMAL_EXPERIMENT_DEFAULTS["movement_hyperparameters"]["gamma"]),
         ddqn_gamma=(1.0 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0.99),
         calibration=calibration,
         expected_experiment_metadata={
@@ -2636,6 +2638,10 @@ def run_evaluate(args):
         / (f"ep_{checkpoint_episode}" if checkpoint_required else "no_checkpoint"),
         "eval",
     )
+    if os.name == "nt" and len(str(output_dir.resolve())) >= 200:
+        # Long run names push files in this folder past the Windows 260-character limit; the extended-length
+        # prefix lifts it for everything written below.
+        output_dir = Path("\\\\?\\" + str(output_dir.resolve()))
     reward_step_path = output_dir / "reward_step_records.jsonl"
     reward_step_records = _reward_step_record_metadata(
         getattr(args, "record_reward_steps", False), reward_step_path

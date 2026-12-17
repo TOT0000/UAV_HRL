@@ -808,6 +808,26 @@ def verify_connectivity_penalty_share(env, range_m=400.0, free_m=340.0, weight=1
     return weight * penalty / max(count, 1)
 
 
+def verify_shared_connectivity_penalty(env):
+    """VERIFICATION-ONLY (UAV_VERIFY_CONN_PENALTY=shared): direct connectivity penalty split over the UAVs that
+    can close the gap (see verify_connectivity.py), scaled by UAV_VERIFY_CONN_WEIGHT (default 2)."""
+    from verify_connectivity import connectivity
+
+    n = int(env.num_UAV)
+    gs = np.asarray(getattr(env, "GS_pos", GROUND_STATION_POSITION_M), dtype=np.float64)
+    pos = np.asarray([env.uav_dict[i].get_position() for i in range(n)], dtype=np.float64) - gs
+    roles = [_tasks_by_type(env, i) for i in range(n)]
+    holder = np.array([bool(r["FOV"] or r["COM"]) for r in roles])
+    idle = np.array([bool(r["Hovering"]) for r in roles]) & ~holder
+    if os.environ.get("UAV_VERIFY_IDLE_AGENT") != "1":
+        idle[:] = False
+    holder[PERMANENT_GS_GATEWAY_UAV_ID] = idle[PERMANENT_GS_GATEWAY_UAV_ID] = False
+    as_batch = lambda a: torch.as_tensor(a).unsqueeze(0)
+    with torch.no_grad():
+        result = connectivity(as_batch(pos), as_batch(holder), as_batch(idle), as_batch(holder | idle))
+    return float(os.environ.get("UAV_VERIFY_CONN_WEIGHT", "2.0")) * result["share"][0].numpy()
+
+
 def movement_constraint_penalties(env):
     """Compute post-action C9, C10, and assigned COM range penalties.
 
@@ -961,13 +981,19 @@ def movement_constraint_penalties(env):
                 ),
                 # shares whose sum equals the team mean penalties used by the original reward
                 "verify_penalty_share_by_uav": (
-                    MOVEMENT_CONSTRAINT_WEIGHT_C9 * c9_raw_by_uav / max(len(c9_values), 1)
+                    # UAV_VERIFY_C9_WEIGHT (default 1.0) scales only this training share; the formal
+                    # constant stays 1.0 because the checkpoint contract requires it.
+                    MOVEMENT_CONSTRAINT_WEIGHT_C9
+                    * float(os.environ.get("UAV_VERIFY_C9_WEIGHT", "1.0"))
+                    * c9_raw_by_uav / max(len(c9_values), 1)
                     + MOVEMENT_CONSTRAINT_WEIGHT_COM * com_penalty_by_uav / max(len(com_values), 1)
                 ),
                 # Separate key so UAV_VERIFY_NO_PENALTY (which zeroes the C9/COM shares) does not remove it.
                 **(
                     {"verify_conn_penalty_share_by_uav": verify_connectivity_penalty_share(env)}
                     if os.environ.get("UAV_VERIFY_CONN_PENALTY") == "1"
+                    else {"verify_conn_penalty_share_by_uav": verify_shared_connectivity_penalty(env)}
+                    if os.environ.get("UAV_VERIFY_CONN_PENALTY") == "shared"
                     else {}
                 ),
             }
