@@ -195,3 +195,6 @@ results/
 runs/
 logs/
 *.log
+
+# Local Git history backup
+/range_progress_routing.bundle

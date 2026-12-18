@@ -1,6 +1,10 @@
 """Train, exactly resume, or evaluate one registered trajectory method."""
 
 from __future__ import annotations
+from episode_rate_config import (
+    add_episode_rate_arguments, episode_rate_overrides,
+    validate_episode_rate_normal_resume,
+)
 
 import argparse
 from dataclasses import fields
@@ -20,6 +24,16 @@ from routing_modes import (
 )
 
 from centralized_movement import JOINT_ACTION_DIM, MOVEMENT_STATE_DIM
+from movement_ablation import (
+    MOVEMENT_ABLATION_PRESETS,
+    MOVEMENT_START_FIELDS,
+    movement_ablation_provenance,
+    movement_training_contract_metadata,
+    resolve_movement_ablation_options,
+)
+from movement_control import (
+    MOVEMENT_CONTROL_FIELDS, normalize_movement_control_config,
+)
 from com_capacity_calibration import load_com_capacity_reference
 from evaluation_metrics import write_evaluation_outputs
 from experiment_config import (
@@ -508,6 +522,19 @@ def _read_movement_performance_history(path):
             raise RuntimeError(
                 "movement performance history contains invalid non-tail JSON"
             ) from exc
+        new_summary = isinstance(row, dict) and row.get("schema_version") == "episode-rate-global-summary-v1"
+        if new_summary:
+            valid = (type(row.get("episode")) is int
+                     and type(row.get("system_eligible_packets")) is int
+                     and type(row.get("system_violated_packets")) is int
+                     and 0 <= row["system_violated_packets"] <= row["system_eligible_packets"]
+                     and isinstance(row.get("episode_rate_global"), dict)
+                     and isinstance(row.get("movement_reward_decomposition"), dict)
+                     and "intervals" not in row)
+            if not valid:
+                raise RuntimeError("episode-rate performance summary contains an invalid row")
+            rows.append(row)
+            continue
         if (
             not isinstance(row, dict)
             or row.get("schema_version")
@@ -521,6 +548,14 @@ def _read_movement_performance_history(path):
 
 
 def _movement_performance_episode_row(episode_row):
+    if episode_row.get("delay_constraint_mode") == "episode_rate_global":
+        return dict(schema_version="episode-rate-global-summary-v1",
+                    episode=int(episode_row["episode"]), scenario_id=episode_row.get("scenario_id"),
+                    system_eligible_packets=episode_row["system_qos_eligible_packets"],
+                    system_violated_packets=episode_row["system_qos_violation_count"],
+                    system_dvp=episode_row["system_qos_violation_probability"],
+                    episode_rate_global=episode_row["episode_rate_global"],
+                    movement_reward_decomposition=episode_row["movement_reward_decomposition"])
     return {
         "schema_version": MOVEMENT_PERFORMANCE_HISTORY_SCHEMA_VERSION,
         "episode": int(episode_row["episode"]),
@@ -980,6 +1015,12 @@ def _add_training_options(parser):
     parser.add_argument("--output-root")
     parser.add_argument("--checkpoint-interval", type=int)
     parser.add_argument(
+        "--training-manifest",
+        help="optional existing train manifest with exactly --episodes entries and matching seed",
+    )
+    _add_movement_ablation_options(parser)
+    _add_optional_diagnostic_options(parser)
+    parser.add_argument(
         "--record-reward-steps",
         action="store_true",
         help="stream one reconstructable movement-reward row per one-second step",
@@ -1001,6 +1042,7 @@ def _add_training_options(parser):
         default=None,
         help="required origin-anchored interval for new_roi_periodic",
     )
+    add_episode_rate_arguments(parser)
     parser.add_argument(
         "--td3-delay-cost",
         choices=("on", "off"),
@@ -1028,6 +1070,72 @@ def _add_training_options(parser):
         action="store_true",
         help="one non-formal episode/transition by default, without checkpoints",
     )
+
+
+def _nonnegative_steps(value):
+    try:
+        steps = int(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer") from exc
+    if steps < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer")
+    return steps
+
+
+def _add_movement_ablation_options(parser):
+    parser.add_argument("--movement-ablation", choices=tuple(MOVEMENT_ABLATION_PRESETS))
+    parser.add_argument(
+        "--movement-critic-action-encoding", choices=("raw_heading", "sin_cos")
+    )
+    for name in ("critic", "actor", "behavior"):
+        parser.add_argument(f"--movement-{name}-start-steps", type=_nonnegative_steps)
+    parser.add_argument("--movement-control-variant", choices=("legacy", "height_feasible_antisat"),
+                        default=None, help="default legacy; resume omission restores the saved variant")
+    parser.add_argument("--movement-antisat-logit-limit", type=float, default=None,
+                        help="new-variant pre-tanh vertical excess threshold; default3.0")
+    parser.add_argument("--movement-antisat-beta", type=float, default=None,
+                        help="new-variant actor-only anti-saturation weight; default0.001")
+
+
+def _add_optional_diagnostic_options(parser):
+    parser.add_argument(
+        "--record-movement-diagnostics", action="store_true", default=None,
+        help="record bounded movement learner/behavior diagnostics",
+    )
+    parser.add_argument(
+        "--routing-cost-audit", action="store_true", default=None,
+        help="record observational routing deadline-cost attribution diagnostics",
+    )
+
+
+def _movement_cli_overrides(args):
+    result = resolve_movement_ablation_options(
+        getattr(args, "movement_ablation", None),
+        encoding=getattr(args, "movement_critic_action_encoding", None),
+        critic_start_steps=getattr(args, "movement_critic_start_steps", None),
+        actor_start_steps=getattr(args, "movement_actor_start_steps", None),
+        behavior_start_steps=getattr(args, "movement_behavior_start_steps", None),
+    )
+    requested = {field: getattr(args, field, None) for field in MOVEMENT_CONTROL_FIELDS
+                 if getattr(args, field, None) is not None}
+    if requested:
+        normalized = normalize_movement_control_config(requested)
+        result.update({field: normalized[field] for field in requested})
+    return result
+
+
+def _restore_resume_movement_settings(resolved, args):
+    saved = movement_training_contract_metadata(resolved["training_config"])
+    saved.update(normalize_movement_control_config(resolved["training_config"]))
+    requested = _movement_cli_overrides(args)
+    for field, value in requested.items():
+        if value != saved[field]:
+            raise RuntimeError(
+                f"resume movement setting conflicts with saved run: {field}: "
+                f"saved={saved[field]}, requested={value}"
+            )
+    resolved["training_config"].update(saved)
+    return saved
 
 
 def build_parser():
@@ -1060,10 +1168,6 @@ def build_parser():
             method_parser.add_argument(
                 "--llm-worker-timeout", type=float, default=60.0
             )
-            method_parser.add_argument(
-                "--training-manifest",
-                help="optional existing train manifest with exactly --episodes entries",
-            )
         if method.llm_explorer_enabled:
             method_parser.add_argument(
                 "--llm-explorer-log-mode",
@@ -1091,10 +1195,6 @@ def build_parser():
                 help="use the deterministic offline guidance client",
             )
         if is_rnd_method(method):
-            method_parser.add_argument(
-                "--training-manifest",
-                help="optional existing train manifest with exactly --episodes entries",
-            )
             method_parser.add_argument("--rnd-eta", type=float, default=0.5)
             method_parser.add_argument("--rnd-gamma", type=float, default=0.99)
             method_parser.add_argument("--rnd-learning-rate", type=float, default=1e-4)
@@ -1132,6 +1232,8 @@ def build_parser():
         help="optional exact-resume assertion for a saved periodic run",
     )
     resume.add_argument("--record-reward-steps", action="store_true")
+    _add_movement_ablation_options(resume)
+    _add_optional_diagnostic_options(resume)
     resume.add_argument(
         "--mutual-next-hop-guard",
         choices=("on", "off"),
@@ -1176,6 +1278,7 @@ def build_parser():
         default=None,
     )
     evaluate.add_argument("--record-reward-steps", action="store_true")
+    _add_optional_diagnostic_options(evaluate)
     evaluate.add_argument(
         "--smoke",
         action="store_true",
@@ -1292,7 +1395,7 @@ def _load_run_context(run_directory):
 
 def _llm_run_artifact(run_dir, resolved, method):
     if not method.llm_enabled:
-        return None, None, MOVEMENT_STATE_DIM
+        return None, None, MOVEMENT_STATE_DIM + (4 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0)
     expected = resolved.get("llm_artifact_identity")
     if not isinstance(expected, dict):
         raise RuntimeError("LLM run metadata lacks its approved artifact identity")
@@ -1523,17 +1626,20 @@ def _base_resolved(run_dir, method, manifest, config, values, args, git_sha):
             "episode_commit_semantics": "completed_episode_atomic_replace",
         },
         "movement_performance_history_artifact": {
-            "schema_version": MOVEMENT_PERFORMANCE_HISTORY_SCHEMA_VERSION,
+            "schema_version": ("episode-rate-global-summary-v1" if config.delay_constraint_mode == "episode_rate_global" else MOVEMENT_PERFORMANCE_HISTORY_SCHEMA_VERSION),
             "format": "one_episode_per_jsonl_row",
             "path": str(
                 (run_dir / MOVEMENT_PERFORMANCE_HISTORY_FILENAME).resolve()
             ),
-            "interval_semantics": "one_authoritative_movement_interval_row",
+            "interval_semantics": ("bounded_episode_summary_no_interval_rows" if config.delay_constraint_mode == "episode_rate_global" else "one_authoritative_movement_interval_row"),
         },
         "formal_checkpoint_episode": FORMAL_CHECKPOINT_EPISODE,
         "movement_hyperparameters": FORMAL_EXPERIMENT_DEFAULTS["movement_hyperparameters"],
         "effective_movement_agent_configuration": movement_agent_configuration(
             method, config
+        ),
+        "movement_ablation": movement_ablation_provenance(
+            getattr(args, "movement_ablation", None), config, smoke=args.smoke
         ),
         "effective_routing_agent_configuration": routing_agent_configuration(
             method, config
@@ -1591,6 +1697,13 @@ def run(args):
     )
     values = _resolved_values(args)
     method = args.method
+    movement_overrides = _movement_cli_overrides(args)
+    td3_only_options = set(movement_overrides) - {"movement_control_variant"}
+    if method.agent != "td3" and (td3_only_options or movement_overrides.get("movement_control_variant", "legacy") != "legacy"):
+        raise ValueError("movement ablations require a TD3 movement method")
+    if movement_overrides.get("movement_control_variant") == "height_feasible_antisat":
+        if method.method_id != "td3_dinkelbach" or not resolve_routing_guard(args.routing_mode, args.mutual_next_hop_guard):
+            raise ValueError("height_feasible_antisat requires original A td3_dinkelbach and --mutual-next-hop-guard on")
     if args.routing_training_diagnostics and method.routing != "safe_ddqn":
         raise ValueError(
             "--routing-training-diagnostics requires a safe-DDQN method"
@@ -1706,6 +1819,10 @@ def run(args):
         ),
         td3_delay_cost_scale_packets=args.td3_delay_cost_scale_packets,
         td3_delay_cost_eta=args.td3_delay_cost_eta,
+        **episode_rate_overrides(args),
+        record_movement_diagnostics=bool(getattr(args, "record_movement_diagnostics", False)),
+        routing_cost_audit=bool(getattr(args, "routing_cost_audit", False)),
+        **movement_overrides,
     )
     manifest.save(run_dir / "scenario_manifest.json")
     resolved = _base_resolved(run_dir, method, manifest, config, values, args, git_sha)
@@ -1884,6 +2001,8 @@ def _episode_directories(root):
 
 def run_resume(args):
     run_dir, resolved, method, manifest = _load_run_context(args.run_directory)
+    validate_episode_rate_normal_resume(resolved)
+    _restore_resume_movement_settings(resolved, args)
     restore_resume_routing_mode(resolved, getattr(args, "routing_mode", None))
     saved_guard = resolved.get("mutual_next_hop_guard")
     if isinstance(saved_guard, bool):
@@ -2032,6 +2151,11 @@ def run_resume(args):
 
     config = _training_config_from_resolved(
         resolved,
+        **{
+            name: bool(getattr(args, name))
+            for name in ("record_movement_diagnostics", "routing_cost_audit")
+            if getattr(args, name, None) is not None
+        },
         **(
             {"total_episodes": target_episodes}
             if target_episodes is not None
@@ -2054,9 +2178,9 @@ def run_resume(args):
         inspect_full_resume_checkpoint,
         movement_state_dim=movement_state_dim,
         joint_action_dim=JOINT_ACTION_DIM,
-        routing_state_dim=ROUTING_STATE_DIM,
+        routing_state_dim=ROUTING_STATE_DIM + (4 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0),
         td3_gamma=1.0,
-        ddqn_gamma=0.99,
+        ddqn_gamma=(1.0 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0.99),
         calibration=calibration,
         expected_experiment_metadata={
             **expected_experiment,
@@ -2081,9 +2205,9 @@ def run_resume(args):
         inspect_model_checkpoint,
         movement_state_dim=movement_state_dim,
         joint_action_dim=JOINT_ACTION_DIM,
-        routing_state_dim=ROUTING_STATE_DIM,
+        routing_state_dim=ROUTING_STATE_DIM + (4 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0),
         td3_gamma=1.0,
-        ddqn_gamma=0.99,
+        ddqn_gamma=(1.0 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0.99),
         calibration=calibration,
         expected_experiment_metadata={
             **expected_experiment,
@@ -2472,9 +2596,9 @@ def run_evaluate(args):
             allow_safe_constraint_config_mismatch=True,
             movement_state_dim=movement_state_dim,
             joint_action_dim=JOINT_ACTION_DIM,
-            routing_state_dim=ROUTING_STATE_DIM,
+            routing_state_dim=ROUTING_STATE_DIM + (4 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0),
             td3_gamma=1.0,
-            ddqn_gamma=0.99,
+            ddqn_gamma=(1.0 if resolved["training_config"].get("delay_constraint_mode") == "episode_rate_global" else 0.99),
             calibration=calibration,
             expected_experiment_metadata={
                 "method_spec_fingerprint": method.compatible_fingerprints,
@@ -2513,19 +2637,44 @@ def run_evaluate(args):
         getattr(args, "record_reward_steps", False), reward_step_path
     )
     manifest.save(output_dir / "scenario_manifest.json")
+    source_movement_config = (
+        inspected["metadata"].get("experiment", {}).get("formal_config")
+        if inspected is not None
+        else resolved["training_config"]
+    ) or resolved["training_config"]
     config = TrainingConfig(
         total_episodes=evaluation_episodes,
+        **{k:v for k,v in resolved["training_config"].items()
+           if k == "delay_constraint_mode" or k.startswith("episode_rate_")
+           if k in {field.name for field in fields(TrainingConfig)}},
         routing_mode=evaluation_routing_mode,
         mode="custom",
         episode_seconds=episode_seconds,
         routing_slot_seconds=FORMAL_EXPERIMENT_DEFAULTS["routing_slot_seconds"],
         warmup_joint_transitions=0,
+        **{
+            key: value
+            for key, value in movement_training_contract_metadata(
+                source_movement_config
+            ).items()
+            if key in ("movement_critic_action_encoding", *MOVEMENT_START_FIELDS)
+        },
+        **normalize_movement_control_config(source_movement_config),
+        **{
+            name: bool(
+                resolved["training_config"].get(name, False)
+                if getattr(args, name, None) is None
+                else getattr(args, name)
+            )
+            for name in ("record_movement_diagnostics", "routing_cost_audit")
+        },
         batch_size=1,
         enable_model_checkpoints=False,
         enable_full_resume=False,
         enable_plots=False,
         enable_csv=False,
         random_seed=int(resolved["seed"]),
+        run_directory=str(output_dir),
         task_reassignment_trigger_mode=(
             evaluation_reassignment_mode
         ),
@@ -2623,6 +2772,10 @@ def run_evaluate(args):
         "evaluation_run_directory": str(output_dir),
         "formal_evaluation": formal_evaluation,
         "smoke_evaluation": bool(args.smoke),
+        "movement_ablation": resolved.get("movement_ablation"),
+        "source_movement_training_contract": movement_training_contract_metadata(
+            source_movement_config
+        ),
         "reward_step_records": reward_step_records,
         "task_reassignment_event_artifact": {
             "schema_version": TASK_REASSIGNMENT_EVENT_SCHEMA_VERSION,

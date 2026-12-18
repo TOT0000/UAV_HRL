@@ -138,9 +138,9 @@ class ResumeRecoveryTest(unittest.TestCase):
             "routing_agent_configuration": {
                 "lambda_cost": 0.0,
                 "initial_lambda_cost": 0.0,
-                "normalized_eta_c": 0.01,
-                "qos_target_probability": 0.01,
-                "system_dvp_target": 0.01,
+                "normalized_eta_c": self.formal_config["safe_ddqn_eta_c"],
+                "qos_target_probability": self.formal_config["safe_ddqn_system_dvp_target"],
+                "system_dvp_target": self.formal_config["safe_ddqn_system_dvp_target"],
                 "lambda_update_scope": "episode_end",
                 "lambda_update_mode": "direct_episode_system_dvp",
                 "cost_denominator": "episode_system_eligible_packets",

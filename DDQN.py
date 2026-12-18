@@ -21,6 +21,7 @@ from experiment_config import (
     ROUTING_TAU,
 )
 from rng_contract import NamedRNGStreams, build_torch_module
+from episode_rate_global import ROUTING_RATE_CONTEXT_DIM, ROUTING_RATE_CONTEXT_SCHEMA
 
 """
 Implementation of Double DQN for gym environments with discrete action space.
@@ -62,6 +63,11 @@ def routing_action_mask_from_state(next_state, action_dim):
 
     num_uav = int(action_dim) - 1
     state_dim = next_state.shape[1]
+    # The opt-in global-rate schema appends context after the complete legacy
+    # routing observation; action features and authoritative masks stay put.
+    canonical_dim = num_uav + 25 + len(ROUTING_ACTION_FEATURE_GROUPS) * int(action_dim)
+    if state_dim == canonical_dim + ROUTING_RATE_CONTEXT_DIM:
+        state_dim = canonical_dim
     if state_dim == 5 * num_uav + 20:
         mask_start = num_uav + 7
     elif state_dim == 6 * num_uav + 30:
@@ -153,7 +159,27 @@ class DDQN:
         qos_target_probability=SAFE_DDQN_QOS_TARGET_PROBABILITY,
         rng_streams=None,
         master_seed=0,
+        *,
+        delay_constraint_mode="legacy",
+        episode_rate_K_route=None,
+        episode_rate_count_scale=100000.0,
+        episode_rate_coefficient_scale=10000.0,
     ):
+        if delay_constraint_mode not in {"legacy", "episode_rate_global"}:
+            raise ValueError("unsupported Safe-DDQN delay constraint mode")
+        self.delay_constraint_mode = delay_constraint_mode
+        self.episode_rate_K_route = episode_rate_K_route
+        self.episode_rate_count_scale = float(episode_rate_count_scale)
+        self.episode_rate_coefficient_scale = float(episode_rate_coefficient_scale)
+        if delay_constraint_mode == "episode_rate_global":
+            canonical_dim = int(action_dim) - 1 + 25 + len(ROUTING_ACTION_FEATURE_GROUPS) * int(action_dim)
+            if int(state_dim) != canonical_dim + ROUTING_RATE_CONTEXT_DIM or float(gamma) != 1.0:
+                raise ValueError("episode_rate_global requires context-augmented routing state and gamma=1")
+            if any(value is None or not np.isfinite(value) or value <= 0 for value in
+                   (episode_rate_K_route, self.episode_rate_count_scale,
+                    self.episode_rate_coefficient_scale)):
+                raise ValueError("episode_rate_global routing K/context scales must be positive")
+            self.episode_rate_K_route = float(episode_rate_K_route)
         self.rng_streams = rng_streams or NamedRNGStreams(master_seed)
         init_seed = self.rng_streams.master_seed
         self.exploration_rng = self.rng_streams.numpy("safe_ddqn_exploration")
@@ -181,14 +207,15 @@ class DDQN:
         self.learning_rate = float(lr)
         self.action_dim = action_dim
         self.lambda_cost = float(lambda_cost)
-        self.initial_lambda_cost = float(SAFE_DDQN_INITIAL_LAMBDA_COST)
+        self.initial_lambda_cost = float(lambda_cost if delay_constraint_mode == "episode_rate_global" else SAFE_DDQN_INITIAL_LAMBDA_COST)
         self.eta_c = float(eta_c)
         self.qos_target_probability = float(qos_target_probability)
         if (
             not np.isfinite(self.lambda_cost)
             or self.lambda_cost < 0.0
             or not np.isfinite(self.eta_c)
-            or self.eta_c <= 0.0
+            or self.eta_c < 0.0
+            or (self.eta_c == 0.0 and self.delay_constraint_mode == "legacy")
             or not np.isfinite(self.qos_target_probability)
             or not 0.0 <= self.qos_target_probability <= 1.0
         ):
@@ -212,6 +239,10 @@ class DDQN:
         self.cost_target_update_count = 0
         self.training_diagnostics_enabled = False
         self._training_diagnostic_events = []
+        if self.delay_constraint_mode == "episode_rate_global":
+            self.loss_log = collections.deque(maxlen=128)
+            self.cost_loss_log = collections.deque(maxlen=128)
+        self.last_training_summary = None
     def select_action(
         self,
         state,
@@ -230,6 +261,7 @@ class DDQN:
             raise ValueError(
                 "safe-DDQN action selection must use the episode lambda_cost"
             )
+        state = self._current_constraint_observation(state)
         state_t = torch.FloatTensor(state.reshape(1, -1)).to(device)
         with torch.no_grad():
             q_r = self.q_network(state_t).cpu().numpy().flatten()      # reward Q
@@ -356,6 +388,7 @@ class DDQN:
             for network in (self.q_network, self.cost_network)
             for module in network.modules()
         }
+        state = self._current_constraint_observation(state)
         state_t = torch.FloatTensor(np.asarray(state).reshape(1, -1)).to(device)
         with torch.no_grad():
             q_r = self.q_network(state_t).detach().cpu().numpy().flatten()
@@ -405,6 +438,14 @@ class DDQN:
             "reward_argmax_action": int(np.argmax(masked_q_r)),
             "safe_argmax_action": int(np.argmax(masked_q_safe)),
         }
+
+    def _current_constraint_observation(self, state):
+        if getattr(self, "delay_constraint_mode", "legacy") == "episode_rate_global":
+            from episode_rate_global import RateContextScales, rewrite_routing_context
+            return rewrite_routing_context(
+                state, self.lambda_cost * self.episode_rate_K_route,
+                RateContextScales(self.episode_rate_count_scale, self.episode_rate_coefficient_scale))
+        return state
 
     def _routing_action_mask(self, next_state):
         return routing_action_mask_from_state(next_state, self.action_dim)
@@ -479,7 +520,7 @@ class DDQN:
         return float(updated)
 
     def constraint_state(self):
-        return {
+        state = {
             "lambda_cost": float(self.lambda_cost),
             "initial_lambda_cost": float(self.initial_lambda_cost),
             "normalized_eta_c": float(self.eta_c),
@@ -509,8 +550,34 @@ class DDQN:
                 self.cost_multiplier_skipped_episode_count
             ),
         }
+        if self.delay_constraint_mode == "episode_rate_global":
+            state.update(
+                delay_constraint_mode=self.delay_constraint_mode,
+                constraint_schema_version="episode-rate-global-safe-ddqn-v2",
+                routing_context_schema=ROUTING_RATE_CONTEXT_SCHEMA,
+                routing_context_dimension=ROUTING_RATE_CONTEXT_DIM,
+                cost_signal="K_route*(D_next-D_pre-target*terminal); signed",
+                cost_denominator="episode_equal_deadline_window_rate",
+                episode_rate_K_route=self.episode_rate_K_route,
+                episode_rate_count_scale=self.episode_rate_count_scale,
+                episode_rate_coefficient_scale=self.episode_rate_coefficient_scale,
+                routing_gamma=float(self.gamma),
+                effective_lambda_cost=float(self.lambda_cost * self.episode_rate_K_route),
+                effective_eta=float(self.eta_c * self.episode_rate_K_route),
+                last_effective_lambda_cost_used=(None if self.last_lambda_cost_used is None else self.last_lambda_cost_used * self.episode_rate_K_route),
+                last_effective_lambda_cost_after=(None if self.last_lambda_cost_after is None else self.last_lambda_cost_after * self.episode_rate_K_route),
+                last_effective_lambda_cost_delta=(None if self.last_lambda_cost_used is None else (self.last_lambda_cost_after - self.last_lambda_cost_used) * self.episode_rate_K_route),
+                dual_warmup_policy="update_each_nonempty_episode_independent_of_optimizer_warmup",
+            )
+        return state
 
     def load_constraint_state(self, state, *, allow_hyperparameter_mismatch=False):
+        checkpoint_mode = (state or {}).get("delay_constraint_mode", "legacy")
+        if checkpoint_mode != self.delay_constraint_mode:
+            raise RuntimeError("Safe-DDQN delay mode differs; legacy and episode_rate_global require separate training")
+        if self.delay_constraint_mode == "episode_rate_global":
+            self._load_episode_rate_constraint_state(state)
+            return
         required = {
             "lambda_cost",
             "initial_lambda_cost",
@@ -575,18 +642,69 @@ class DDQN:
             state.get("cost_multiplier_skipped_episode_count", 0)
         )
 
+    def _load_episode_rate_constraint_state(self, state):
+        expected = {
+            "constraint_schema_version": "episode-rate-global-safe-ddqn-v2",
+            "routing_context_schema": ROUTING_RATE_CONTEXT_SCHEMA,
+            "routing_context_dimension": ROUTING_RATE_CONTEXT_DIM,
+            "episode_rate_K_route": self.episode_rate_K_route,
+            "episode_rate_count_scale": self.episode_rate_count_scale,
+            "episode_rate_coefficient_scale": self.episode_rate_coefficient_scale,
+            "initial_lambda_cost": self.initial_lambda_cost,
+            "normalized_eta_c": self.eta_c,
+            "qos_target_probability": self.qos_target_probability,
+            "system_dvp_target": self.qos_target_probability,
+            "routing_gamma": 1.0,
+            "lambda_update_scope": "episode_end",
+            "lambda_update_mode": "direct_episode_system_dvp",
+            "cost_denominator": "episode_equal_deadline_window_rate",
+            "reference_packet_count": None,
+            "episode_violation_accumulator": 0.0,
+            "episode_eligible_packet_accumulator": 0,
+            "mid_episode_checkpoint_supported": False,
+            "dual_warmup_policy": "update_each_nonempty_episode_independent_of_optimizer_warmup",
+        }
+        required = set(self.constraint_state())
+        if required.difference(state) or any(key not in state or state[key] != value for key, value in expected.items()):
+            raise RuntimeError("episode_rate_global Safe-DDQN constraint configuration is incompatible")
+        for field in ("lambda_cost", "cost_multiplier_update_count", "cost_multiplier_skipped_episode_count"):
+            if field not in state or not np.isfinite(state[field]) or state[field] < 0:
+                raise RuntimeError("episode_rate_global Safe-DDQN constraint state is incomplete or invalid")
+            if field != "lambda_cost" and int(state[field]) != state[field]:
+                raise RuntimeError("episode_rate_global Safe-DDQN update counters must be integers")
+        value = float(state["lambda_cost"])
+        if state.get("effective_lambda_cost") != value * self.episode_rate_K_route:
+            raise RuntimeError("episode_rate_global effective routing multiplier is inconsistent")
+        self.lambda_cost = value
+        self.cost_multiplier_update_count = int(state["cost_multiplier_update_count"])
+        self.cost_multiplier_skipped_episode_count = int(state["cost_multiplier_skipped_episode_count"])
+        for field in ("last_episode_violation_count", "last_episode_eligible_packet_count",
+                      "last_episode_violation_probability", "last_lambda_cost_used",
+                      "last_lambda_cost_after", "last_lambda_update_status"):
+            setattr(self, field, state.get(field))
+
     def train(self, replay_buffer, batch_size=64):
 
-        (
-            state, action, next_state, reward, _unused_cost, not_done,
-            _action_mask, next_action_mask,
-        ) = replay_buffer.sample_with_masks(batch_size)
-        (
-            cost_state, cost_action, cost_next_state, cost, cost_not_done,
-            _cost_action_mask, cost_next_action_mask,
-        ) = (
-            replay_buffer.sample_cost_with_masks(batch_size)
-        )
+        if self.delay_constraint_mode == "episode_rate_global":
+            if getattr(replay_buffer, "delay_cost_mode", None) != self.delay_constraint_mode or float(getattr(replay_buffer, "episode_rate_K", -1)) != self.episode_rate_K_route:
+                raise ValueError("episode_rate_global requires its matching global-slot replay and K")
+            scales = getattr(replay_buffer, "rate_context_scales", None)
+            if scales is None or scales.count_scale != self.episode_rate_count_scale or scales.effective_cost_scale != self.episode_rate_coefficient_scale:
+                raise ValueError("episode_rate_global routing replay context scales differ from online state scales")
+            (state, action, next_state, reward, cost, not_done,
+             _action_mask, next_action_mask) = replay_buffer.sample_with_masks(
+                batch_size, current_lambda_cost=self.lambda_cost)
+            cost_state, cost_action, cost_next_state = state, action, next_state
+            cost_not_done, cost_next_action_mask = not_done, next_action_mask
+        else:
+            (
+                state, action, next_state, reward, _unused_cost, not_done,
+                _action_mask, next_action_mask,
+            ) = replay_buffer.sample_with_masks(batch_size)
+            (
+                cost_state, cost_action, cost_next_state, cost, cost_not_done,
+                _cost_action_mask, cost_next_action_mask,
+            ) = replay_buffer.sample_cost_with_masks(batch_size)
 
         q_values = self.q_network(state)
         q_values = q_values.gather(1, action.unsqueeze(1)).squeeze(1)
@@ -621,9 +739,25 @@ class DDQN:
         self.cost_optimizer.zero_grad()
         cost_loss.backward()
         self.cost_optimizer.step()
+        audit = getattr(replay_buffer, "routing_cost_audit_collector", None)
+        audit_batch = getattr(replay_buffer, "_routing_cost_audit_last_batch", None)
+        if audit is not None and audit_batch is not None:
+            audit.observe_cost_batch(
+                audit_batch, trained=True, gamma=self.gamma,
+                bellman_targets=target_c.detach().cpu().tolist(),
+            )
         self.cost_loss_log.append(cost_loss.item())
         self.cost_optimizer_update_count += 1
         self.num_training += 1
+        if self.delay_constraint_mode == "episode_rate_global":
+            self.last_training_summary = {
+                "update": int(self.num_training), "batch_size": int(batch_size),
+                "reward_loss": float(loss.item()), "cost_loss": float(cost_loss.item()),
+                "signed_cost_min": float(cost.min().item()), "signed_cost_max": float(cost.max().item()),
+                "cost_target_min": float(target_c.min().item()), "cost_target_max": float(target_c.max().item()),
+                "lambda_cost": float(self.lambda_cost), "effective_lambda_cost": self.lambda_cost * self.episode_rate_K_route,
+                "cost_context": "update-time lambda for same-slot reward/cost rows",
+            }
         if self.training_diagnostics_enabled:
             self._training_diagnostic_events.append(
                 {
@@ -635,6 +769,8 @@ class DDQN:
                     "cost_loss": float(cost_loss.item()),
                 }
             )
+            if self.delay_constraint_mode == "episode_rate_global":
+                del self._training_diagnostic_events[:-128]
         # print("q_values.shape =", q_values.shape)
         # print("target_q.shape =", target_q.shape)
 

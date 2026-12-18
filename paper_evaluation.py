@@ -14,6 +14,8 @@ from routing_modes import (
     DEFAULT_ROUTING_MODE, RANGE_PROGRESS_ROUTING_MODE, normalize_routing_mode,
     saved_routing_mode,
 )
+from movement_ablation import MOVEMENT_START_FIELDS, movement_training_contract_metadata
+from movement_control import normalize_movement_control_config
 
 from Channel_model import (
     S2U_TX_POWER_DBM,
@@ -833,7 +835,11 @@ def _evaluation_config(
     task_reassignment_trigger_mode=DEFAULT_TASK_REASSIGNMENT_TRIGGER_MODE,
     task_reassignment_interval_seconds=None,
     routing_mode=DEFAULT_ROUTING_MODE,
+    source_training_config=None,
+    run_directory=None,
 ):
+    source = source_training_config or {}
+    movement_contract = movement_training_contract_metadata(source)
     return TrainingConfig(
         total_episodes=int(episodes),
         routing_mode=routing_mode,
@@ -841,6 +847,14 @@ def _evaluation_config(
         episode_seconds=int(episode_seconds),
         routing_slot_seconds=FORMAL_EXPERIMENT_DEFAULTS["routing_slot_seconds"],
         warmup_joint_transitions=0,
+        **{
+            field: movement_contract[field]
+            for field in ("movement_critic_action_encoding", *MOVEMENT_START_FIELDS)
+        },
+        **normalize_movement_control_config(source),
+        record_movement_diagnostics=bool(source.get("record_movement_diagnostics", False)),
+        routing_cost_audit=bool(source.get("routing_cost_audit", False)),
+        run_directory=str(run_directory) if run_directory is not None else None,
         batch_size=1,
         enable_model_checkpoints=False,
         enable_full_resume=False,
@@ -1484,6 +1498,11 @@ def run_paper_evaluation(
                     task_reassignment_trigger_mode,
                     task_reassignment_interval_seconds,
                     routing_mode=routing_mode,
+                    source_training_config=(
+                        (context.get("checkpoint_metadata") or {}).get("experiment", {}).get("formal_config")
+                        or context.get("expected_training_config")
+                    ),
+                    run_directory=point_dir,
                 ),
                 scenario_manifest=manifest,
                 method_spec=method,

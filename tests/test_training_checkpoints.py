@@ -1786,7 +1786,9 @@ class FullResumeCheckpointTest(unittest.TestCase):
                     load_full_resume_checkpoint(**common)
                 load_networks.assert_not_called()
 
-            metadata["checkpoint_schema_version"] = CHECKPOINT_SCHEMA_VERSION + 1
+            # v41 is a known, intentionally rejected episode-rate control
+            # contract; use a genuinely unknown version for this generic case.
+            metadata["checkpoint_schema_version"] = CHECKPOINT_SCHEMA_VERSION + 1000
             metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "checkpoint_schema_version"):
                 load_full_resume_checkpoint(**common)

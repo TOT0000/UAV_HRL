@@ -44,6 +44,11 @@ def create_movement_agent(
             tau=hyperparameters["tau"],
             actor_lr=hyperparameters["actor_learning_rate"],
             critic_lr=hyperparameters["critic_learning_rate"],
+            critic_action_encoding=effective["movement_critic_action_encoding"],
+            movement_control_variant=getattr(config, "movement_control_variant", "legacy"),
+            movement_antisat_logit_limit=getattr(config, "movement_antisat_logit_limit", 3.0),
+            movement_antisat_beta=getattr(config, "movement_antisat_beta", 0.001),
+            movement_command_seconds=1.0,
         )
     if method_spec.agent == "ddpg":
         return CentralizedDDPG(

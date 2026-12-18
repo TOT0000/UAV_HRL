@@ -10,9 +10,24 @@ import re
 import shutil
 import uuid
 import zipfile
+from collections import deque
 
 import numpy as np
 import torch
+from movement_ablation import (
+    MOVEMENT_START_FIELDS,
+    movement_training_contract_metadata,
+    resolve_movement_training_timing,
+)
+from movement_action_encoding import critic_action_encoding_metadata
+from movement_control import (
+    HEIGHT_FEASIBLE_ANTISAT, MOVEMENT_CONTROL_FIELDS,
+    movement_control_metadata, normalize_movement_control_config,
+    validate_height_bounds,
+)
+from episode_rate_global import (
+    ROUTING_RATE_CONTEXT_DIM, ROUTING_RATE_CONTEXT_SCHEMA, ROUTING_CONTROL_CONTRACT,
+)
 
 
 def _checkpoint_copytree(source, destination):
@@ -119,6 +134,137 @@ from dinkelbach_blocks import (
 )
 
 CHECKPOINT_SCHEMA_VERSION = 40
+PRE_PRESELECTION_EPISODE_RATE_CHECKPOINT_SCHEMA_VERSION = 41
+EPISODE_RATE_CHECKPOINT_SCHEMA_VERSION = 42
+EPISODE_RATE_CONTEXT_SCHEMA = "episode-rate-global-context-v2"
+EPISODE_RATE_ROUTING_STATE_SCHEMA = ROUTING_RATE_CONTEXT_SCHEMA
+EPISODE_RATE_CONFIG_FIELDS = (
+    "delay_constraint_mode", "episode_rate_K_move", "episode_rate_K_route",
+    "episode_rate_eta_move", "episode_rate_eta_route", "episode_rate_initial_mu",
+    "episode_rate_initial_lambda", "episode_rate_count_scale",
+    "episode_rate_coefficient_scale", "episode_rate_lambda_scale",
+)
+EPISODE_RATE_PROVENANCE_DEFAULTS = {
+    "episode_rate_scale_source": "unspecified",
+    "episode_rate_scale_artifact_sha256": None,
+    "episode_rate_pilot_max_episodes": None,
+}
+
+
+def _episode_rate_scale_provenance(config):
+    return {key: config.get(key, default)
+            for key, default in EPISODE_RATE_PROVENANCE_DEFAULTS.items()}
+
+
+def _delay_mode(config):
+    mode = (config or {}).get("delay_constraint_mode", "legacy")
+    if mode not in {"legacy", "episode_rate_global"}:
+        raise RuntimeError("checkpoint delay constraint mode is invalid")
+    return mode
+
+
+def _metadata_delay_mode(metadata):
+    formal = ((metadata.get("experiment") or {}).get("formal_config") or {})
+    mode = _delay_mode(metadata)
+    if mode != _delay_mode(formal):
+        raise RuntimeError("checkpoint delay mode disagrees with formal configuration")
+    return mode
+
+
+def _validate_delay_config_pair(actual, expected):
+    if _delay_mode(actual) != _delay_mode(expected):
+        raise RuntimeError("legacy and episode_rate_global checkpoints are incompatible; start a separate run")
+    if _delay_mode(actual) == "episode_rate_global":
+        for key in EPISODE_RATE_CONFIG_FIELDS:
+            if key not in actual or key not in expected or actual[key] != expected[key]:
+                raise RuntimeError(f"episode_rate_global checkpoint configuration differs: {key}")
+        if _episode_rate_scale_provenance(actual) != _episode_rate_scale_provenance(expected):
+            raise RuntimeError("episode_rate_global checkpoint scale provenance differs")
+
+
+def _validate_episode_rate_metadata(metadata):
+    if metadata.get("checkpoint_schema_version") == PRE_PRESELECTION_EPISODE_RATE_CHECKPOINT_SCHEMA_VERSION:
+        raise RuntimeError(
+            "checkpoint schema v41 used empty-HOL forced WAIT; restored legacy "
+            "preselection/held-slot control requires schema v42 and a fresh run. "
+            "Neither exact resume nor automatic weights-only migration is supported"
+        )
+    if _metadata_delay_mode(metadata) != "episode_rate_global":
+        if metadata.get("checkpoint_schema_version") == EPISODE_RATE_CHECKPOINT_SCHEMA_VERSION:
+            raise RuntimeError("checkpoint_schema_version 42 requires episode_rate_global; cannot load as legacy")
+        return
+    formal = metadata["experiment"]["formal_config"]
+    expected = {
+        "checkpoint_schema_version": EPISODE_RATE_CHECKPOINT_SCHEMA_VERSION,
+        "episode_rate_context_schema": EPISODE_RATE_CONTEXT_SCHEMA,
+        "movement_state_dim": MOVEMENT_STATE_DIM + 4,
+        "routing_state_dim": ROUTING_STATE_DIM + ROUTING_RATE_CONTEXT_DIM,
+        "routing_context_schema": ROUTING_RATE_CONTEXT_SCHEMA,
+        "routing_context_dimension": ROUTING_RATE_CONTEXT_DIM,
+        "routing_state_schema_version": EPISODE_RATE_ROUTING_STATE_SCHEMA,
+        "movement_agent_kind": "td3", "routing_agent_kind": "safe_ddqn",
+        "routing_ddqn_gamma": 1.0, "movement_agent_gamma": 1.0,
+        "routing_control_contract": ROUTING_CONTROL_CONTRACT,
+    }
+    if any(metadata.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("episode_rate_global checkpoint schema/dimensions/gammas are incompatible; retraining required")
+    for key in EPISODE_RATE_CONFIG_FIELDS:
+        if key not in formal:
+            raise RuntimeError(f"episode_rate_global checkpoint lacks explicit configuration: {key}")
+        if key != "delay_constraint_mode":
+            value = formal[key]
+            strictly_positive = "_K_" in key or key.endswith("_scale")
+            if not isinstance(value, (float, int)) or not np.isfinite(value) or value < 0 or (strictly_positive and value == 0):
+                raise RuntimeError(f"episode_rate_global checkpoint configuration is invalid: {key}")
+    context = metadata.get("episode_rate_context_configuration")
+    if context != {key: formal[key] for key in EPISODE_RATE_CONFIG_FIELDS}:
+        raise RuntimeError("episode_rate_global context metadata disagrees with formal configuration")
+    provenance = _episode_rate_scale_provenance(formal)
+    if metadata.get("episode_rate_scale_provenance") != provenance:
+        raise RuntimeError("episode_rate_global scale provenance disagrees with formal configuration")
+    source = provenance["episode_rate_scale_source"]
+    digest = provenance["episode_rate_scale_artifact_sha256"]
+    pilot_limit = provenance["episode_rate_pilot_max_episodes"]
+    if not isinstance(source, str) or not source:
+        raise RuntimeError("episode_rate_global scale source is invalid")
+    if digest is not None and (not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+        raise RuntimeError("episode_rate_global scale artifact SHA256 is invalid")
+    if source == "predefined_experimental":
+        if (digest is None or type(pilot_limit) is not int or not 1 <= pilot_limit <= 40
+                or int(formal.get("total_episodes", 0)) > pilot_limit):
+            raise RuntimeError("predefined_experimental checkpoint lacks bounded pilot provenance")
+    elif pilot_limit is not None:
+        raise RuntimeError("episode_rate_global pilot limit requires predefined_experimental source")
+
+
+def _routing_replay_fields(replay):
+    if getattr(replay, "delay_cost_mode", "legacy") == "episode_rate_global":
+        fields = tuple(getattr(replay, "checkpoint_fields", ()))
+        if not fields or not {"rate_signed_cost", "rate_pre_V", "rate_pre_N", "rate_post_V", "rate_post_N", "rate_terminal"}.issubset(fields):
+            raise RuntimeError("episode_rate_global replay lacks explicit raw-rate checkpoint fields")
+        return fields
+    return ROUTING_REPLAY_FIELDS
+
+
+def _validate_episode_rate_training_state(training_state, formal_config):
+    if _delay_mode(formal_config) != "episode_rate_global":
+        return
+    from episode_rate_global import EpisodeRateLedger
+    state = training_state.get("episode_rate_global_state")
+    if not isinstance(state, dict) or set(state) != {"ledger", "routing_pending", "movement_pending"}:
+        raise RuntimeError("episode_rate_global full checkpoint lacks explicit ledger and pending-slot state")
+    if state["routing_pending"] != {} or state["movement_pending"] is not None:
+        raise RuntimeError("episode_rate_global full resume requires drained episode-boundary slot buffers")
+    try:
+        ledger = EpisodeRateLedger.from_state_dict(state["ledger"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError("episode_rate_global checkpoint ledger is invalid") from error
+    expected_slots = int(float(formal_config["episode_seconds"]) / float(formal_config["routing_slot_seconds"]))
+    if not ledger.terminal or ledger.next_slot_index != expected_slots or ledger.target_probability != .05 or ledger.slots_per_interval != 4:
+        raise RuntimeError("episode_rate_global ledger does not end at the true episode boundary")
+    packet = training_state.get("packet_engine_state") or {}
+    if (packet.get("system_violated_packets"), packet.get("system_eligible_packets")) != (ledger.V, ledger.N):
+        raise RuntimeError("episode_rate_global checkpoint counts disagree with canonical packet counts")
 PRE_COMPLETE_ROUTING_REWARD_CHECKPOINT_SCHEMA_VERSION = 39
 PRE_S2G_GROUND_RAYLEIGH_SR_OBSERVATION_CHECKPOINT_SCHEMA_VERSION = 38
 PRE_S2G_MISSION_TRAFFIC_CHECKPOINT_SCHEMA_VERSION = 37
@@ -179,6 +325,11 @@ POTENTIAL_SHAPING_FIELD = "potential_shaping"
 
 def _joint_replay_fields(replay):
     fields = list(JOINT_REPLAY_FIELDS)
+    if getattr(replay, "delay_cost_mode", "legacy") == "episode_rate_global":
+        additions = tuple(getattr(replay, "checkpoint_fields", ()))
+        if not additions:
+            raise RuntimeError("episode_rate_global movement replay lacks checkpoint schema")
+        fields.extend(field for field in additions if field not in fields)
     if bool(getattr(replay, "record_llm_reward", False)):
         fields.append(LLM_EXTRA_REWARD_FIELD)
     if bool(getattr(replay, "record_potential_shaping", False)):
@@ -217,6 +368,16 @@ FORMAL_CORE_CONFIG_FIELDS = (
     "episode_seconds",
     "routing_slot_seconds",
     "warmup_joint_transitions",
+    "movement_critic_action_encoding",
+    *MOVEMENT_START_FIELDS,
+    "movement_training_timing_contract_version",
+    "movement_critic_action_encoding_schema_version",
+    "movement_critic_action_input_dim",
+    *MOVEMENT_CONTROL_FIELDS,
+    "movement_control_contract_version",
+    "movement_control_configuration",
+    "movement_command_seconds",
+    "movement_max_vertical_speed_mps",
     "batch_size",
     "policy_delay",
     "beta_search",
@@ -946,6 +1107,32 @@ def _validate_safe_ddqn_constraint_metadata(
     if metadata.get("routing_agent_kind", "safe_ddqn") != "safe_ddqn":
         return
     routing = metadata.get("routing_agent_configuration") or {}
+    if _metadata_delay_mode(metadata) == "episode_rate_global":
+        formal = metadata["experiment"]["formal_config"]
+        expected = {
+            "delay_constraint_mode": "episode_rate_global",
+            "constraint_schema_version": "episode-rate-global-safe-ddqn-v2",
+            "routing_context_schema": ROUTING_RATE_CONTEXT_SCHEMA,
+            "routing_context_dimension": ROUTING_RATE_CONTEXT_DIM,
+            "lambda_update_scope": "episode_end",
+            "lambda_update_mode": "direct_episode_system_dvp",
+            "cost_denominator": "episode_equal_deadline_window_rate",
+            "reference_packet_count": None,
+            "mid_episode_checkpoint_supported": False,
+            "routing_gamma": 1.0,
+            "episode_rate_K_route": formal["episode_rate_K_route"],
+            "episode_rate_count_scale": formal["episode_rate_count_scale"],
+            "episode_rate_coefficient_scale": formal["episode_rate_coefficient_scale"],
+            "initial_lambda_cost": formal["episode_rate_initial_lambda"],
+            "normalized_eta_c": formal["episode_rate_eta_route"],
+            "qos_target_probability": .05, "system_dvp_target": .05,
+        }
+        if any(key not in routing or routing[key] != value for key, value in expected.items()):
+            raise RuntimeError("episode_rate_global Safe-DDQN metadata is incompatible")
+        multiplier = routing.get("lambda_cost")
+        if multiplier is None or not np.isfinite(multiplier) or multiplier < 0 or routing.get("effective_lambda_cost") != multiplier * formal["episode_rate_K_route"]:
+            raise RuntimeError("episode_rate_global routing multiplier metadata is invalid")
+        return
     structural_expected = {
         "lambda_update_scope": "episode_end",
         "lambda_update_mode": "direct_episode_system_dvp",
@@ -1021,9 +1208,22 @@ def _movement_agent_configuration(agent, resolved_configuration=None):
         ),
         "twin_critics": kind == "td3",
     }
+    actual.update(critic_action_encoding_metadata(
+        getattr(agent, "action_dim", NUM_UAV * 3),
+        getattr(agent, "critic_action_encoding", "raw_heading"),
+    ))
+    actual.update({key:value for key,value in movement_control_metadata(agent).items()
+                   if key != "movement_height_bounds"})
     if resolved_configuration is None:
         return actual
     resolved = dict(resolved_configuration)
+    for field, value in movement_control_metadata(resolved).items():
+        if field != "movement_height_bounds":
+            resolved.setdefault(field, value)
+    for field, value in critic_action_encoding_metadata(
+        getattr(agent, "action_dim", NUM_UAV * 3), "raw_heading"
+    ).items():
+        resolved.setdefault(field, value)
     mismatches = {
         field: (resolved.get(field), value)
         for field, value in actual.items()
@@ -1035,6 +1235,82 @@ def _movement_agent_configuration(agent, resolved_configuration=None):
             f"{mismatches}"
         )
     return resolved
+
+
+def _validate_movement_control_contract(metadata, agent=None):
+    """Missing old fields mean legacy, never new action/loss semantics."""
+    formal = dict((metadata.get("experiment") or {}).get("formal_config") or {})
+    # The model-only API also supports minimal metadata fixtures without formal
+    # settings, but an explicitly new root contract can never inherit legacy.
+    values = dict(formal)
+    for field in MOVEMENT_CONTROL_FIELDS:
+        if field not in values and field in metadata:
+            values[field] = metadata[field]
+    expected = movement_control_metadata(values)
+    for label, settings in (("formal", formal), ("root", metadata)):
+        for field, value in expected.items():
+            if field == "movement_height_bounds":
+                continue
+            if field in settings and settings[field] != value:
+                raise RuntimeError(f"checkpoint movement control contract disagrees with {label} metadata: {field}")
+    is_new = expected["movement_control_variant"] == HEIGHT_FEASIBLE_ANTISAT
+    if is_new:
+        missing = [field for field in expected if field != "movement_height_bounds" and field not in metadata]
+        if missing:
+            raise RuntimeError(f"height_feasible_antisat checkpoint control metadata is incomplete: {missing}")
+        if "movement_height_bounds" not in metadata:
+            raise RuntimeError("height_feasible_antisat checkpoint lacks the actual per-UAV height bounds")
+        try:
+            validate_height_bounds(metadata["movement_height_bounds"], num_uav=int(metadata.get("num_uav", 16)))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("checkpoint actual height bounds are invalid") from exc
+    if agent is not None:
+        live = movement_control_metadata(agent)
+        for field in expected:
+            if field == "movement_height_bounds":
+                continue
+            if live.get(field) != expected[field]:
+                raise RuntimeError(f"checkpoint movement control variant/loss is incompatible: {field}; start an independent run")
+        bounds = getattr(agent, "movement_height_bounds", None)
+        if is_new and bounds is not None and movement_control_metadata(agent)["movement_height_bounds"] != metadata["movement_height_bounds"]:
+            raise RuntimeError("checkpoint movement height bounds are incompatible with the live agent")
+    return expected
+
+
+def _restore_movement_control_geometry(metadata, agent):
+    if metadata.get("movement_control_variant", "legacy") == HEIGHT_FEASIBLE_ANTISAT:
+        agent.configure_height_control(metadata["movement_height_bounds"], command_seconds=metadata["movement_command_seconds"])
+
+
+def _validate_movement_action_contract(metadata, agent=None):
+    """Missing legacy fields mean raw headings, never an encoding wildcard."""
+    formal = dict((metadata.get("experiment") or {}).get("formal_config") or {})
+    formal.setdefault(
+        "movement_critic_action_encoding",
+        metadata.get("movement_critic_action_encoding", "raw_heading"),
+    )
+    expected = movement_training_contract_metadata(
+        formal, action_dim=int(metadata.get("joint_action_dim", NUM_UAV * 3))
+    )
+    for field, value in expected.items():
+        if field in formal and formal[field] is not None and formal[field] != value:
+            raise RuntimeError(f"checkpoint formal movement contract is incompatible: {field}")
+    for field, value in expected.items():
+        if field in metadata and metadata[field] != value:
+            raise RuntimeError(f"checkpoint movement action/timing contract is incompatible: {field}")
+    if agent is not None:
+        live = critic_action_encoding_metadata(
+            getattr(agent, "action_dim", int(metadata.get("joint_action_dim", NUM_UAV * 3))),
+            getattr(agent, "critic_action_encoding", "raw_heading"),
+        )
+        for field, value in live.items():
+            if expected[field] != value:
+                raise RuntimeError(
+                    f"checkpoint movement critic action encoding is incompatible: {field}: "
+                    f"checkpoint={expected[field]}, current={value}"
+                )
+    _validate_movement_control_contract(metadata, agent)
+    return expected
 
 
 def _validate_effective_formal_movement_config(formal_config, kind, metadata=None):
@@ -1052,6 +1328,18 @@ def _validate_effective_formal_movement_config(formal_config, kind, metadata=Non
     nested = formal_config.get("movement_agent_configuration")
     if nested is not None and metadata is not None:
         actual = metadata.get("movement_agent_configuration")
+        contract = {**movement_training_contract_metadata(formal_config),
+                    **{key:value for key,value in movement_control_metadata(formal_config).items() if key != "movement_height_bounds"}}
+        for settings in (nested, actual):
+            if isinstance(settings, dict):
+                for field, value in contract.items():
+                    if field in settings and settings[field] != value:
+                        raise RuntimeError(
+                            "checkpoint nested movement action/timing configuration "
+                            f"disagrees with formal config: {field}"
+                        )
+        nested = {**contract, **nested} if isinstance(nested, dict) else nested
+        actual = {**contract, **actual} if isinstance(actual, dict) else actual
         if nested != actual:
             raise RuntimeError(
                 "checkpoint formal movement-agent configuration is incompatible "
@@ -1183,10 +1471,19 @@ def _base_metadata(
     kind = _agent_kind(td3)
     experiment = dict(experiment_metadata or {})
     formal_config = experiment.get("formal_config") or {}
+    contract_config = dict(formal_config)
+    contract_config.setdefault(
+        "movement_critic_action_encoding", getattr(td3, "critic_action_encoding", "raw_heading")
+    )
     resolved_movement = formal_config.get("movement_agent_configuration")
     resolved_routing = formal_config.get("routing_agent_configuration")
+    rate_mode = _delay_mode(formal_config)
+    if getattr(ddqn, "delay_constraint_mode", "legacy") != rate_mode:
+        raise RuntimeError("routing agent delay mode disagrees with checkpoint formal configuration")
     metadata = {
-        "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
+        **movement_training_contract_metadata(contract_config, action_dim=joint_action_dim),
+        **movement_control_metadata(td3),
+        "checkpoint_schema_version": (EPISODE_RATE_CHECKPOINT_SCHEMA_VERSION if rate_mode == "episode_rate_global" else CHECKPOINT_SCHEMA_VERSION),
         "visual_sensing_contract_version": VISUAL_SENSING_CONTRACT_VERSION,
         "visual_sensing_configuration": visual_sensing_metadata(),
         "checkpoint_type": checkpoint_type,
@@ -1194,7 +1491,7 @@ def _base_metadata(
         "movement_state_dim": int(movement_state_dim),
         "joint_action_dim": int(joint_action_dim),
         "routing_state_dim": int(routing_state_dim),
-        "routing_state_schema_version": ROUTING_STATE_SCHEMA_VERSION,
+        "routing_state_schema_version": (EPISODE_RATE_ROUTING_STATE_SCHEMA if rate_mode == "episode_rate_global" else ROUTING_STATE_SCHEMA_VERSION),
         "routing_action_dim": ROUTING_ACTION_DIM,
         "routing_action_order": "UAV_0_through_UAV_N_minus_1_then_GS",
         "routing_action_feature_groups": list(ROUTING_ACTION_FEATURE_GROUPS),
@@ -1318,6 +1615,29 @@ def _base_metadata(
     if experiment_metadata is not None:
         metadata["experiment"] = experiment
     metadata.update(routing_mode_metadata(formal_config.get("routing_mode")))
+    if rate_mode == "episode_rate_global":
+        metadata.update(
+            delay_constraint_mode=rate_mode,
+            routing_state_schema_version=EPISODE_RATE_ROUTING_STATE_SCHEMA,
+            routing_base_state_schema_version=ROUTING_STATE_SCHEMA_VERSION,
+            episode_rate_context_schema=EPISODE_RATE_CONTEXT_SCHEMA,
+            routing_context_schema=ROUTING_RATE_CONTEXT_SCHEMA,
+            routing_context_dimension=ROUTING_RATE_CONTEXT_DIM,
+            episode_rate_context_configuration={key: formal_config[key] for key in EPISODE_RATE_CONFIG_FIELDS},
+            movement_feature_schema_version=f"{MOVEMENT_FEATURE_SCHEMA_VERSION}+episode-rate-global-v1",
+            movement_state_feature_schema={
+                "base": movement_state_feature_schema(),
+                "appended_fields": ["deadline_window_V", "deadline_window_N", "effective_mu_delay_K", "lambda_EE"],
+                "state_dim": MOVEMENT_STATE_DIM + 4,
+            },
+            state_contract="16-uav-search-fov-com-task-aware-v5+episode-rate-global-v1",
+            routing_cost_chain="global-slot-to-real-episode-terminal; signed; gamma=1",
+            routing_dual_warmup_policy="update_each_nonempty_episode_independent_of_optimizer_warmup",
+            routing_control_contract=ROUTING_CONTROL_CONTRACT,
+            episode_rate_scale_provenance=_episode_rate_scale_provenance(formal_config),
+        )
+        _validate_episode_rate_metadata(metadata)
+    _validate_movement_control_contract(metadata, td3)
     return metadata
 
 
@@ -1417,6 +1737,24 @@ def _validate_formal_config(actual_config, expected_config, fields):
     # Missing mode is the pre-option strict contract, never a wildcard.
     actual_config = dict(actual_config)
     expected_config = dict(expected_config)
+    _validate_delay_config_pair(actual_config, expected_config)
+    for configuration in (actual_config, expected_config):
+        contract = movement_training_contract_metadata(configuration)
+        for field in (
+            "movement_critic_action_encoding_schema_version",
+            "movement_critic_action_input_dim",
+            "movement_training_timing_contract_version",
+        ):
+            if field in configuration and configuration[field] != contract[field]:
+                raise RuntimeError(f"checkpoint formal movement configuration is incompatible: {field}")
+    actual_config.update(movement_training_contract_metadata(actual_config))
+    expected_config.update(movement_training_contract_metadata(expected_config))
+    for configuration in (actual_config, expected_config):
+        control = movement_control_metadata(configuration)
+        for field, value in control.items():
+            if field in configuration and configuration[field] != value:
+                raise RuntimeError(f"checkpoint formal movement control configuration is incompatible: {field}")
+        configuration.update(control)
     actual_config["routing_mode"] = normalize_routing_mode(actual_config.get("routing_mode"))
     expected_config["routing_mode"] = normalize_routing_mode(expected_config.get("routing_mode"))
     mismatches = {
@@ -1608,6 +1946,7 @@ def _checkpoint_uses_dinkelbach(metadata):
 
 
 def _validate_checkpoint_schema(metadata):
+    _validate_episode_rate_metadata(metadata)
     mode = normalize_routing_mode(metadata.get("routing_mode"))
     formal_mode = normalize_routing_mode(
         ((metadata.get("experiment") or {}).get("formal_config") or {}).get("routing_mode")
@@ -1615,7 +1954,7 @@ def _validate_checkpoint_schema(metadata):
     if mode != formal_mode:
         raise RuntimeError("checkpoint routing_mode conflicts with formal training configuration")
     schema = metadata.get("checkpoint_schema_version")
-    if schema != CHECKPOINT_SCHEMA_VERSION:
+    if schema not in {CHECKPOINT_SCHEMA_VERSION, EPISODE_RATE_CHECKPOINT_SCHEMA_VERSION}:
         if schema == PRE_COMPLETE_ROUTING_REWARD_CHECKPOINT_SCHEMA_VERSION:
             raise RuntimeError(
                 "checkpoint schema v39 contains timely-only routing reward "
@@ -1716,7 +2055,8 @@ def _validate_checkpoint_schema(metadata):
             f"checkpoint={schema}, expected={CHECKPOINT_SCHEMA_VERSION}"
         )
     routing_state_dim = metadata.get("routing_state_dim")
-    if routing_state_dim is not None and int(routing_state_dim) != ROUTING_STATE_DIM:
+    expected_routing_dim = ROUTING_STATE_DIM + (ROUTING_RATE_CONTEXT_DIM if _metadata_delay_mode(metadata) == "episode_rate_global" else 0)
+    if routing_state_dim is not None and int(routing_state_dim) != expected_routing_dim:
         raise RuntimeError(
             "checkpoint routing_state_dim is incompatible with the action-wise "
             "GS-progress schema and must be retrained: "
@@ -1727,6 +2067,7 @@ def _validate_checkpoint_schema(metadata):
         raise RuntimeError("checkpoint visual sensing contract is incompatible; retraining required")
     if schema in {
         CHECKPOINT_SCHEMA_VERSION,
+        EPISODE_RATE_CHECKPOINT_SCHEMA_VERSION,
         ROUTING_LIFECYCLE_CHECKPOINT_SCHEMA_VERSION,
         PRE_ROUTING_LIFECYCLE_CHECKPOINT_SCHEMA_VERSION,
         PRE_ADAPTIVE_SAFE_DDQN_CHECKPOINT_SCHEMA_VERSION,
@@ -1772,7 +2113,7 @@ def _validate_checkpoint_schema(metadata):
             "routing_reward_contract_version": routing_mode_metadata(
                 metadata.get("routing_mode")
             ).get("routing_reward_contract_version", ROUTING_REWARD_CONTRACT_VERSION),
-            "routing_state_schema_version": ROUTING_STATE_SCHEMA_VERSION,
+            "routing_state_schema_version": (EPISODE_RATE_ROUTING_STATE_SCHEMA if _metadata_delay_mode(metadata) == "episode_rate_global" else ROUTING_STATE_SCHEMA_VERSION),
             "packet_qos_contract_version": PACKET_QOS_CONTRACT_VERSION,
         }
         replay_contract = metadata.get("movement_replay_contract_version")
@@ -1860,6 +2201,15 @@ def _formal_config_for_validation(metadata, actual_config, expected_config):
         for field in FORMAL_CORE_CONFIG_FIELDS:
             if (
                 field not in ROUTING_EXPLORATION_CONFIG_FIELDS
+                and field not in {
+                    "movement_critic_action_encoding", *MOVEMENT_START_FIELDS,
+                    "movement_training_timing_contract_version",
+                    "movement_critic_action_encoding_schema_version",
+                    "movement_critic_action_input_dim",
+                    *MOVEMENT_CONTROL_FIELDS,
+                    "movement_control_contract_version", "movement_control_configuration",
+                    "movement_command_seconds", "movement_max_vertical_speed_mps",
+                }
                 and field not in actual_config
                 and field in expected_config
             ):
@@ -1967,6 +2317,7 @@ def validate_model_checkpoint_metadata(
                 f"checkpoint {key} is incompatible: "
                 f"checkpoint={actual}, expected={expected}"
             )
+    _validate_movement_action_contract(metadata)
     _validate_td3_gamma_alias(metadata)
     if td3_gamma is not None:
         gamma_key = _movement_gamma_key(metadata, schema)
@@ -2176,9 +2527,11 @@ def load_model_checkpoint(
         ),
     )
     metadata = inspected["metadata"]
+    _validate_movement_action_contract(metadata, td3)
     payload = torch.load(
         checkpoint_dir / "models.pt", map_location="cpu", weights_only=False
     )
+    _restore_movement_control_geometry(metadata, td3)
     _load_network_states(
         payload, td3, ddqn,
         allow_safe_constraint_config_mismatch=(
@@ -2192,7 +2545,21 @@ def load_model_checkpoint(
     return metadata
 
 
-def _save_replay(path, replay, fields):
+def _rate_replay_contract(replay):
+    if getattr(replay, "delay_cost_mode", "legacy") != "episode_rate_global":
+        return None
+    scales = getattr(replay, "rate_context_scales", None)
+    if scales is None or not getattr(replay, "replay_schema_version", None):
+        raise RuntimeError("episode_rate_global replay lacks explicit scale/schema metadata")
+    return {
+        "delay_cost_mode": "episode_rate_global",
+        "replay_schema_version": str(replay.replay_schema_version),
+        "episode_rate_K": float(replay.episode_rate_K),
+        "rate_context_scales": scales.metadata() if hasattr(scales, "metadata") else dict(scales),
+    }
+
+
+def _save_replay(path, replay, fields, *, include_rng=False):
     size = int(replay.size)
     arrays = {
         field: np.asarray(
@@ -2217,6 +2584,15 @@ def _save_replay(path, replay, fields):
         "total_added": int(getattr(replay, "total_added", size)),
         "n_step_buffer": list(getattr(replay, "n_step_buffer", [])),
     }
+    if include_rng:
+        generator = getattr(replay, "rng", None)
+        if not isinstance(generator, np.random.Generator):
+            raise RuntimeError("feasible-height replay lacks a NumPy sampling generator")
+        metadata["rng_state_contract"] = "numpy-bit-generator-state-v1"
+        metadata["rng_bit_generator_state"] = deepcopy(generator.bit_generator.state)
+    rate_contract = _rate_replay_contract(replay)
+    if rate_contract is not None:
+        metadata["episode_rate_contract"] = rate_contract
     if hasattr(replay, "path_cost_size"):
         metadata.update(
             path_cost_ptr=int(replay.path_cost_ptr),
@@ -2243,6 +2619,20 @@ def _save_replay(path, replay, fields):
 def _validate_replay_payload(path, replay, fields, metadata):
     if not isinstance(metadata, dict):
         raise RuntimeError("checkpoint replay metadata is invalid")
+    if "rng_bit_generator_state" in metadata or "rng_state_contract" in metadata:
+        if metadata.get("rng_state_contract") != "numpy-bit-generator-state-v1":
+            raise RuntimeError("checkpoint replay RNG contract is incompatible")
+        generator = getattr(replay, "rng", None)
+        if not isinstance(generator, np.random.Generator):
+            raise RuntimeError("checkpoint replay RNG destination is incompatible")
+        try:
+            probe = deepcopy(generator.bit_generator)
+            probe.state = deepcopy(metadata["rng_bit_generator_state"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("checkpoint replay RNG state is incompatible") from exc
+    rate_contract = _rate_replay_contract(replay)
+    if metadata.get("episode_rate_contract") != rate_contract:
+        raise RuntimeError("replay delay mode/schema/K/context scales are incompatible; no legacy migration is defined")
     expected = {
         "max_size": int(replay.max_size),
         "n_step": int(replay.n_step),
@@ -2297,6 +2687,8 @@ def _validate_replay_payload(path, replay, fields, metadata):
                 else:
                     raise RuntimeError(f"replay object lacks field: {field}")
             target = getattr(replay, field)
+            if rate_contract is not None and saved.dtype != target.dtype:
+                raise RuntimeError(f"episode_rate_global replay field dtype differs: {field}")
             field_size = (
                 int(metadata.get("path_cost_size", 0))
                 if field.startswith("path_cost_")
@@ -2336,6 +2728,22 @@ def _validate_replay_payload(path, replay, fields, metadata):
             raise RuntimeError(
                 "checkpoint replay declares an auxiliary schema without auxiliary fields"
             )
+        if rate_contract is not None:
+            pre_v, pre_n = arrays["rate_pre_V"], arrays["rate_pre_N"]
+            post_v, post_n = arrays["rate_post_V"], arrays["rate_post_N"]
+            if (np.any(pre_v < 0) or np.any(pre_n < pre_v) or np.any(post_v < pre_v)
+                    or np.any(post_n < pre_n) or np.any(post_n < post_v)
+                    or np.any(post_v - pre_v > post_n - pre_n)):
+                raise RuntimeError("episode_rate_global replay cumulative counts are invalid")
+            before = np.divide(pre_v, pre_n, out=np.zeros_like(pre_v, dtype=np.float64), where=pre_n > 0)
+            after = np.divide(post_v, post_n, out=np.zeros_like(post_v, dtype=np.float64), where=post_n > 0)
+            terminal = arrays["rate_terminal"].astype(bool)
+            expected_cost = after - before - .05 * terminal * (post_n > 0)
+            if (not np.allclose(arrays["rate_signed_cost"], expected_cost, rtol=0, atol=1e-12)
+                    or np.any(arrays["rate_mode"] != 1)
+                    or np.any(arrays["rate_K"] != rate_contract["episode_rate_K"])
+                    or not np.array_equal(terminal.reshape(-1), (arrays["not_done"] == 0).reshape(-1))):
+                raise RuntimeError("episode_rate_global replay raw signed cost/terminal contract is inconsistent")
     if not isinstance(metadata.get("n_step_buffer"), (list, tuple)):
         raise RuntimeError("checkpoint replay n-step buffer is invalid")
 
@@ -2385,6 +2793,9 @@ def _load_replay(path, replay, fields, metadata):
     replay.ptr = ptr
     replay.total_added = int(metadata.get("total_added", size))
     replay.n_step_buffer = list(metadata.get("n_step_buffer", []))
+    if "rng_bit_generator_state" in metadata:
+        # Mutate the generator in place: formal runs share its NamedRNGStreams owner.
+        replay.rng.bit_generator.state = deepcopy(metadata["rng_bit_generator_state"])
     if hasattr(replay, "path_cost_size"):
         replay.path_cost_size = int(metadata.get("path_cost_size", 0))
         replay.path_cost_ptr = int(metadata.get("path_cost_ptr", 0))
@@ -2433,7 +2844,8 @@ def _validate_joint_replay_projection_masks(checkpoint_dir, metadata):
                 "full-resume checkpoint is missing joint replay contract "
                 f"fields: {missing}"
             )
-        if int(metadata.get("movement_state_dim", -1)) == MOVEMENT_STATE_DIM:
+        expected_state_dim = MOVEMENT_STATE_DIM + (4 if _metadata_delay_mode(metadata) == "episode_rate_global" else 0)
+        if int(metadata.get("movement_state_dim", -1)) == expected_state_dim:
             validity = np.asarray(arrays["movement_mask_valid"], dtype=bool)
             if not validity.all():
                 raise RuntimeError(
@@ -2484,6 +2896,10 @@ def _movement_training_payload(agent):
         "training_updates": int(agent.num_training),
     }
     if kind == "td3":
+        counters.update(
+            target_critic_updates=int(getattr(agent, "num_target_critic_update_iteration", agent.num_actor_update_iteration)),
+            target_actor_updates=int(getattr(agent, "num_target_actor_update_iteration", agent.num_actor_update_iteration)),
+        )
         return {
             "td3_optimizers": {
                 "actor": agent.actor_optimizer.state_dict(),
@@ -2498,7 +2914,19 @@ def _movement_training_payload(agent):
                 "policy_noise": float(agent.policy_noise),
                 "noise_clip": float(agent.noise_clip),
                 "max_action": float(agent.max_action),
+                "critic_action_encoding": getattr(agent, "critic_action_encoding", "raw_heading"),
+                **normalize_movement_control_config(agent),
             },
+            "movement_control_runtime": (
+                movement_control_metadata(agent)
+                if getattr(agent, "movement_control_variant", "legacy") == HEIGHT_FEASIBLE_ANTISAT
+                else None
+            ),
+            "movement_named_rng_state": (
+                agent.rng_streams.state_dict()
+                if getattr(agent, "movement_control_variant", "legacy") == HEIGHT_FEASIBLE_ANTISAT
+                else None
+            ),
         }
     if kind == "ddpg":
         return {
@@ -2529,6 +2957,26 @@ def _movement_training_payload(agent):
 def _restore_movement_training_payload(agent, payload):
     kind = _agent_kind(agent)
     if kind == "td3":
+        saved_encoding = payload["td3_hyperparameters"].get("critic_action_encoding", "raw_heading")
+        if saved_encoding != getattr(agent, "critic_action_encoding", "raw_heading"):
+            raise RuntimeError("full-resume movement critic action encoding is incompatible")
+        saved_control = normalize_movement_control_config(payload["td3_hyperparameters"])
+        if saved_control != normalize_movement_control_config(agent):
+            raise RuntimeError("full-resume movement control variant/loss configuration is incompatible")
+        if saved_control["movement_control_variant"] == HEIGHT_FEASIBLE_ANTISAT:
+            runtime = payload.get("movement_control_runtime")
+            if not isinstance(runtime, dict) or normalize_movement_control_config(runtime) != saved_control:
+                raise RuntimeError("full-resume feasible height runtime contract is missing or incompatible")
+            _validate_movement_control_contract(runtime, agent)
+            _restore_movement_control_geometry(runtime, agent)
+            named_state = payload.get("movement_named_rng_state")
+            try:
+                probe = NamedRNGStreams(agent.rng_streams.master_seed)
+                probe.load_state_dict(named_state)
+            except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+                raise RuntimeError("full-resume movement named RNG state is incompatible") from exc
+            # Preserve aliases held by environment, replay, and the actor noise sampler.
+            agent.rng_streams.load_state_dict(named_state)
         agent.actor_optimizer.load_state_dict(payload["td3_optimizers"]["actor"])
         agent.critic_1_optimizer.load_state_dict(
             payload["td3_optimizers"]["critic_1"]
@@ -2552,6 +3000,13 @@ def _restore_movement_training_payload(agent, payload):
     agent.num_critic_update_iteration = int(counters["critic_updates"])
     agent.num_actor_update_iteration = int(counters["actor_updates"])
     agent.num_training = int(counters["training_updates"])
+    if kind == "td3":
+        agent.num_target_critic_update_iteration = int(
+            counters.get("target_critic_updates", counters["actor_updates"])
+        )
+        agent.num_target_actor_update_iteration = int(
+            counters.get("target_actor_updates", counters["actor_updates"])
+        )
     for name, value in hyperparameters.items():
         setattr(agent, name, value)
 
@@ -2589,6 +3044,9 @@ def _routing_training_payload(agent):
             getattr(agent, "reward_target_update_count", 0)
         ),
     }
+    if getattr(agent, "delay_constraint_mode", "legacy") == "episode_rate_global":
+        state.update(delay_constraint_mode=agent.delay_constraint_mode,
+                     last_training_summary=deepcopy(agent.last_training_summary))
     if kind == "safe_ddqn":
         return {
             "ddqn_optimizers": {
@@ -2628,7 +3086,9 @@ def _restore_routing_training_payload(agent, payload):
                 "legacy safe-DDQN resume checkpoint lacks constraint state"
             )
         agent.load_constraint_state(state["constraint_state"])
-        agent.cost_loss_log = list(state["cost_loss_log"])
+        agent.cost_loss_log = (deque(state["cost_loss_log"], maxlen=128)
+                               if getattr(agent, "delay_constraint_mode", "legacy") == "episode_rate_global"
+                               else list(state["cost_loss_log"]))
         agent.cost_optimizer_update_count = int(
             state["cost_optimizer_update_count"]
         )
@@ -2649,7 +3109,13 @@ def _restore_routing_training_payload(agent, payload):
         agent.tau = float(state["tau"])
     agent.num_training = int(state["training_updates"])
     agent.target_update_count = int(state.get("target_update_count", 0))
-    agent.loss_log = list(state["loss_log"])
+    if getattr(agent, "delay_constraint_mode", "legacy") == "episode_rate_global":
+        if state.get("delay_constraint_mode") != "episode_rate_global" or float(state["gamma"]) != 1.0 or "last_training_summary" not in state:
+            raise RuntimeError("episode_rate_global routing optimizer state is incompatible")
+        agent.loss_log = deque(state["loss_log"], maxlen=128)
+        agent.last_training_summary = deepcopy(state["last_training_summary"])
+    else:
+        agent.loss_log = list(state["loss_log"])
     agent.reward_optimizer_update_count = int(
         state["reward_optimizer_update_count"]
     )
@@ -2761,6 +3227,7 @@ def save_full_resume_checkpoint(
     checkpoint_dir = Path(checkpoint_dir)
     if not isinstance(training_state, dict):
         raise TypeError("training_state must be an object")
+    _validate_episode_rate_training_state(training_state, formal_config)
     if not isinstance(training_state.get("named_rng_state"), dict):
         rng_streams = NamedRNGStreams(int(formal_config.get("random_seed") or 0))
         for stream_name in CHANNEL_RNG_STREAMS:
@@ -2829,6 +3296,9 @@ def save_full_resume_checkpoint(
             "routing": None,
         }
         movement_kind = _agent_kind(td3)
+        include_replay_rng = (
+            getattr(td3, "movement_control_variant", "legacy") == HEIGHT_FEASIBLE_ANTISAT
+        )
         if movement_kind == "random":
             if joint_replay is not None:
                 raise ValueError("random movement must not allocate a joint replay")
@@ -2839,6 +3309,7 @@ def save_full_resume_checkpoint(
                 temporary / "joint_replay.npz",
                 joint_replay,
                 _joint_replay_fields(joint_replay),
+                include_rng=include_replay_rng,
             )
         routing_kind = _routing_agent_kind(ddqn)
         if routing_kind == "random":
@@ -2850,7 +3321,8 @@ def save_full_resume_checkpoint(
             replay_metadata["routing"] = _save_replay(
                 temporary / "routing_replay.npz",
                 routing_replay,
-                ROUTING_REPLAY_FIELDS,
+                _routing_replay_fields(routing_replay),
+                include_rng=include_replay_rng,
             )
         payload = {
             "networks": _network_states(td3, ddqn),
@@ -3322,6 +3794,7 @@ def _validate_full_metadata(
             raise RuntimeError(
                 f"checkpoint {key} is incompatible: checkpoint={actual}, current={expected}"
             )
+    _validate_movement_action_contract(metadata)
     if movement_agent_kind is not None:
         actual_kind = metadata.get("movement_agent_kind", "td3")
         if actual_kind != movement_agent_kind:
@@ -3619,6 +4092,12 @@ def inspect_full_resume_checkpoint(
     if not isinstance(payload, dict):
         raise RuntimeError("checkpoint full-resume payload is invalid")
     replay_metadata = payload.get("replay_metadata") or {}
+    if metadata.get("movement_control_variant", "legacy") == HEIGHT_FEASIBLE_ANTISAT:
+        for replay_name in ("joint", "routing"):
+            replay_contract = replay_metadata.get(replay_name) or {}
+            if (replay_contract.get("rng_state_contract") != "numpy-bit-generator-state-v1"
+                    or "rng_bit_generator_state" not in replay_contract):
+                raise RuntimeError(f"feasible-height full checkpoint lacks {replay_name} replay RNG state")
     routing_kind = metadata.get("routing_agent_kind", "safe_ddqn")
     routing_replay_path = checkpoint_dir / "routing_replay.npz"
     if routing_kind == "random":
@@ -3645,6 +4124,7 @@ def inspect_full_resume_checkpoint(
         )
     if not isinstance(formal_config, dict):
         raise RuntimeError("checkpoint formal training configuration is invalid")
+    _validate_episode_rate_training_state(training_state, formal_config)
     experiment = metadata.get("experiment") or {}
     experiment_formal_config = experiment["formal_config"]
     _validate_formal_config(
@@ -3652,6 +4132,11 @@ def inspect_full_resume_checkpoint(
         experiment_formal_config,
         FULL_RESUME_CONFIG_FIELDS,
     )
+    if "movement_post_warmup_transition_count" in training_state and "total_joint_transitions" in training_state:
+        behavior_start = resolve_movement_training_timing(formal_config)["movement_behavior_start_steps"]
+        expected_post_behavior = max(int(training_state["total_joint_transitions"]) - behavior_start, 0)
+        if int(training_state["movement_post_warmup_transition_count"]) != expected_post_behavior:
+            raise RuntimeError("checkpoint movement behavior exploration counter is incompatible")
     if (
         metadata["checkpoint_schema_version"]
         >= PRE_MOVEMENT_MASK_CHECKPOINT_SCHEMA_VERSION
@@ -3779,6 +4264,7 @@ def load_full_resume_checkpoint(
     )
     metadata = inspected["metadata"]
     payload = inspected["payload"]
+    _validate_movement_action_contract(metadata, td3)
     replay_metadata = payload["replay_metadata"]
     movement_replay_enabled = bool(
         (metadata.get("capabilities") or {}).get("movement_replay")
@@ -3817,7 +4303,7 @@ def load_full_resume_checkpoint(
         _validate_replay_payload(
             checkpoint_dir / "routing_replay.npz",
             routing_replay,
-            ROUTING_REPLAY_FIELDS,
+            _routing_replay_fields(routing_replay),
             replay_metadata["routing"],
         )
 
@@ -3825,6 +4311,7 @@ def load_full_resume_checkpoint(
     # agents remain untouched until every payload and replay contract has passed.
     td3_probe = deepcopy(td3)
     ddqn_probe = deepcopy(ddqn)
+    _restore_movement_control_geometry(metadata, td3_probe)
     _load_network_states(payload["networks"], td3_probe, ddqn_probe)
     _restore_movement_training_payload(td3_probe, payload)
     _restore_routing_training_payload(ddqn_probe, payload)
@@ -3834,6 +4321,7 @@ def load_full_resume_checkpoint(
         rnd_probe = deepcopy(rnd_explorer)
         rnd_probe.load_state_dict(payload["rnd"], require_full=True)
 
+    _restore_movement_control_geometry(metadata, td3)
     _load_network_states(payload["networks"], td3, ddqn)
     _restore_movement_training_payload(td3, payload)
     _restore_routing_training_payload(ddqn, payload)
@@ -3855,7 +4343,7 @@ def load_full_resume_checkpoint(
         _load_replay(
             checkpoint_dir / "routing_replay.npz",
             routing_replay,
-            ROUTING_REPLAY_FIELDS,
+            _routing_replay_fields(routing_replay),
             replay_metadata["routing"],
         )
     _restore_rng_state(payload["rng_state"])

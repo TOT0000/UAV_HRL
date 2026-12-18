@@ -554,6 +554,8 @@ class PacketEngine:
             int(pkt.get("id", -1))
         )
         if performance_record is not None:
+            if hasattr(self, "_performance_slot_deadline_buckets"):
+                self._deadline_slot_index_remove(performance_record)
             old_bucket_id = int(performance_record["deadline_bucket"])
             old_bucket = self._performance_deadline_buckets[old_bucket_id]
             old_bucket["eligible_packets"] -= 1
@@ -577,7 +579,12 @@ class PacketEngine:
             )
             performance_record["deadline_abs"] = deadline_abs
             performance_record["deadline_bucket"] = new_bucket_id
+            if hasattr(self, "_performance_slot_deadline_buckets"):
+                self._deadline_slot_index_insert(performance_record)
         pkt["deadline_abs"] = deadline_abs
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_deadline_changed(pkt)
         if not self._deadline_index_enabled or pkt.get("done", False):
             return
         pool_idx = int(pkt.get("_pool_idx", -1))
@@ -1090,6 +1097,9 @@ class PacketEngine:
         pkt["routing_eligible_time"] = float(eligible_time)
         self._routing_active_idx.add(pool_idx)
         self.routing_stage_eligible_packet_counts[task_type] += 1
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_routing_entry(pkt, eligible_time)
         return True
 
     def enqueue_packet(self, pkt, uav_id, queue_enter_time):
@@ -1105,6 +1115,9 @@ class PacketEngine:
         pkt["queue_enter_time"] = float(queue_enter_time)
         pkt["_queued_uav"] = uav_id
         self.uav_queues[uav_id].append(pkt)
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_enqueue(pkt, "UAV", uav_id, queue_enter_time)
         self.backlog_bits[uav_id] += max(float(pkt.get("rem_bits", 0.0)), 0.0)
         self._mark_queue_topology_changed(uav_id=uav_id)
         observer = self.delay_diagnostic_observer
@@ -1243,9 +1256,14 @@ class PacketEngine:
                 deadline_bucket, {"eligible_packets": 0, "timely_packets": 0}
             )
             bucket["eligible_packets"] += 1
+            if hasattr(self, "_performance_slot_deadline_buckets"):
+                self._deadline_slot_index_insert(self._performance_deadline_records[int(pkt["id"])])
         self.packet_pool.append(pkt)
         self._active_idx.add(pool_idx)
         self._register_packet_deadline(pkt)
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_packet_created(pkt)
         observer = self.delay_diagnostic_observer
         if observer is not None:
             observer.observe_packet_created(pkt)
@@ -1304,6 +1322,9 @@ class PacketEngine:
         pkt["path"] = [f"SR:{sr_id}"]
         pkt["_queued_sr"] = sr_id
         self.sr_queues[sr_id].append(pkt)
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_enqueue(pkt, "SR", sr_id, generation_time)
         self.s2u_backlog_bits[sr_id] += float(size_bits)
         self._mark_queue_topology_changed(sr_id=sr_id)
         return pkt
@@ -1760,6 +1781,60 @@ class PacketEngine:
             "violated_packets": int(eligible - timely),
         }
 
+    @staticmethod
+    def _deadline_slot_windows(deadline):
+        """Exact membership under the retained quarter-window reference rule.
+
+        Scale-aware tolerance depends on each window's end. Evaluating nearby
+        windows preserves that rule even at a power-of-two tolerance change;
+        a naive ceil(deadline/.25) can disagree within numerical tolerance.
+        """
+        deadline=float(deadline)
+        center=int(math.floor(deadline/ROUTING_SLOT_SECONDS))
+        result=[]
+        for end_index in (center,center+1,center+2):
+            end=end_index*ROUTING_SLOT_SECONDS;start=end-ROUTING_SLOT_SECONDS
+            tolerance=event_time_tolerance_seconds(deadline,end)
+            if deadline>start+tolerance and deadline<=end+tolerance:
+                result.append(end_index)
+        return tuple(result)
+
+    def _deadline_slot_index_insert(self, record):
+        windows=self._deadline_slot_windows(record["deadline_abs"])
+        record["_slot_deadline_windows"]=windows
+        for end_index in windows:
+            bucket=self._performance_slot_deadline_buckets.setdefault(end_index,{"eligible_packets":0,"timely_packets":0})
+            bucket["eligible_packets"]+=1
+            bucket["timely_packets"]+=int(bool(record["timely_delivered"]))
+
+    def _deadline_slot_index_remove(self, record):
+        for end_index in record.pop("_slot_deadline_windows",()):
+            bucket=self._performance_slot_deadline_buckets[end_index]
+            bucket["eligible_packets"]-=1;bucket["timely_packets"]-=int(bool(record["timely_delivered"]))
+            if not bucket["eligible_packets"]:
+                self._performance_slot_deadline_buckets.pop(end_index)
+
+    def enable_deadline_slot_index(self):
+        """Opt in to derived quarter-slot buckets; legacy windows stay unchanged."""
+        if hasattr(self,"_performance_slot_deadline_buckets"):
+            return
+        self._performance_slot_deadline_buckets={}
+        for record in self._performance_deadline_records.values():
+            self._deadline_slot_index_insert(record)
+
+    def deadline_slot_qos_counts(self, start_time_seconds, end_time_seconds):
+        """Exact one-quarter-window counts without an all-packet scan per slot."""
+        start,end=float(start_time_seconds),float(end_time_seconds)
+        if not math.isfinite(start) or not math.isfinite(end) or start<0 or end-start!=ROUTING_SLOT_SECONDS:
+            raise ValueError("indexed QoS query requires one finite nonnegative quarter-second slot")
+        end_index=int(round(end/ROUTING_SLOT_SECONDS))
+        if end_index*ROUTING_SLOT_SECONDS!=end:
+            raise ValueError("indexed QoS query requires exact quarter-second boundaries")
+        self.enable_deadline_slot_index()
+        bucket=self._performance_slot_deadline_buckets.get(end_index,{"eligible_packets":0,"timely_packets":0})
+        eligible,timely=int(bucket["eligible_packets"]),int(bucket["timely_packets"])
+        return {"eligible_packets":eligible,"violated_packets":eligible-timely}
+
     def record_hop_transmission(self, pkt, sender, receiver, bits):
         """Apply partial hop service while keeping the packet at its sender."""
 
@@ -1806,6 +1881,9 @@ class PacketEngine:
         queue.popleft()
         if not queue:
             self.backlog_bits[sender] = 0.0
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_dequeue(pkt)
         self._mark_queue_topology_changed(uav_id=sender)
         pkt["_queued_uav"] = None
         pkt["hops"] = int(pkt.get("hops", 0)) + 1
@@ -3172,12 +3250,17 @@ class PacketEngine:
             record = self._performance_deadline_records.get(int(pkt["id"]))
             if record is None:
                 raise AssertionError("QoS delivery lacks its deadline record")
+            previous_timely=bool(record["timely_delivered"])
             record["timely_delivered"] = bool(timely)
             if timely:
                 bucket = self._performance_deadline_buckets[
                     int(record["deadline_bucket"])
                 ]
                 bucket["timely_packets"] += 1
+            if hasattr(self,"_performance_slot_deadline_buckets"):
+                change=int(bool(timely))-int(previous_timely)
+                for end_index in record["_slot_deadline_windows"]:
+                    self._performance_slot_deadline_buckets[end_index]["timely_packets"]+=change
         pkt["delivered_raw_bits"] = physical_bits
         pkt["delivered_useful_bits"] = useful_bits
         self.total_all_useful_bits += useful_bits
@@ -3631,6 +3714,9 @@ class PacketEngine:
             for sender, mask in dict(effective_masks_by_sender or {}).items()
         }
         stall_context = dict(stall_diagnostic_context or {})
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_slot(env, actions, transition_ids, effective_masks)
         result = self._event_result()
         if bool(collect_first_gen_event_diagnostics):
             result["first_gen_event_diagnostics"] = {
@@ -3767,6 +3853,8 @@ class PacketEngine:
             use_key = (packet_id, transition_id)
             if use_key not in decision_use_keys:
                 decision_use_keys.add(use_key)
+                if audit is not None:
+                    audit.observe_held_packet_use(packet_id, transition_id, event_clock[0])
                 result["packet_decision_uses"].append(
                     {
                         "packet_id": packet_id,
@@ -4257,6 +4345,8 @@ class PacketEngine:
                 )
                 continue
             duration = next_time - t
+            if audit is not None:
+                audit.observe_interval(t, next_time)
             normal_time_progress = any(
                 candidate > t and candidate == next_time
                 for candidate in (
@@ -4881,6 +4971,9 @@ class PacketEngine:
         if current_time is not None:
             pkt["finish_time"] = current_time
         terminal_reason = str(pkt.get("reason", "done"))
+        audit = getattr(self, "routing_cost_audit_collector", None)
+        if audit is not None:
+            audit.observe_terminal(pkt, terminal_reason, pkt.get("finish_time", current_time or 0.0))
         self._record_terminal_outcome(pkt, terminal_reason)
         # 2) remove the packet from whichever per-UAV FIFO currently owns it.
         if remove_from_queue:
@@ -5576,6 +5669,8 @@ class PacketEngine:
         self._routing_active_idx = set()
         self._performance_deadline_records = {}
         self._performance_deadline_buckets = {}
+        if hasattr(self,"_performance_slot_deadline_buckets"):
+            self._performance_slot_deadline_buckets.clear()
         self._reset_deadline_index()
         self._queue_topology_revision += 1
         self._queue_topology_events = [("all", None)]
