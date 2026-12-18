@@ -43,6 +43,12 @@ def create_movement_agent(
             # VERIFICATION-ONLY conventional MARL baseline (centralized critic, team reward).
             from factored_td3 import MATD3
             agent_class = MATD3
+        elif os.environ.get("UAV_VERIFY_MARL") == "matd3_local":
+            # VERIFICATION-ONLY MATD3 baseline with individual rewards and per-UAV centralized critics.
+            if os.environ.get("UAV_VERIFY_FACTORED") != "1":
+                raise ValueError("UAV_VERIFY_MARL=matd3_local needs UAV_VERIFY_FACTORED=1 (per-UAV rewards)")
+            from factored_td3 import LocalRewardMATD3
+            agent_class = LocalRewardMATD3
         elif os.environ.get("UAV_VERIFY_MARL") == "itd3_team":
             # VERIFICATION-ONLY ablation: per-UAV critic trained on the team reward.
             from factored_td3 import IndependentTeamTD3

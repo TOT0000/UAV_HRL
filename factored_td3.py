@@ -352,6 +352,126 @@ class MATD3(FactoredTD3):
 
 
 # ---------------------------------------------------------------------------------------------
+# VERIFICATION-ONLY baseline: MATD3 with INDIVIDUAL rewards (UAV_VERIFY_MARL=matd3_local together with
+# UAV_VERIFY_FACTORED=1). Same shared actor, per-UAV local rewards, shaping, masks, targets, learning rates and
+# network width as FactoredTD3. The only difference is what each UAV's twin critics see:
+#   FactoredTD3 : Q(o_i, a_i)
+#   this class  : Q(o_i, a_i, s, a_1..a_16)   (global state and the actions of all UAVs)
+# Critic parameters are shared over the UAVs; (o_i, a_i) tells the critic whose value it estimates. As in
+# MADDPG/MATD3 the actor update replaces only a_i by pi(o_i) and keeps the other UAVs' replayed actions.
+# ---------------------------------------------------------------------------------------------
+GLOBAL_STATE_DIM = 619
+
+
+class AgentCentralCritic(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.l1 = nn.Linear(OBS_DIM + ACT_FEAT + GLOBAL_STATE_DIM + NUM * ACT_FEAT, 256)
+        self.l2 = nn.Linear(256, 256)
+        self.l3 = nn.Linear(256, 1)
+
+    def forward(self, obs, own_action, state, joint):
+        """obs (B,16,OBS_DIM), own_action (B,16,4), state (B,619), joint (B,16,16,4): the joint action seen by
+        each UAV's critic. Returns (B,16)."""
+        b = obs.shape[0]
+        x = torch.cat([obs, own_action, state.unsqueeze(1).expand(b, NUM, GLOBAL_STATE_DIM),
+                       joint.reshape(b, NUM, NUM * ACT_FEAT)], dim=-1)
+        x = F.relu(self.l1(x))
+        return self.l3(F.relu(self.l2(x)))[..., 0]
+
+
+def _same_joint(feats):
+    """The same joint action (B,16,4) for every UAV's critic -> (B,16,16,4)."""
+    return feats.unsqueeze(1).expand(feats.shape[0], NUM, NUM, ACT_FEAT)
+
+
+class LocalRewardMATD3(FactoredTD3):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        import copy
+        self.critic_1 = AgentCentralCritic().to(device)
+        self.critic_2 = AgentCentralCritic().to(device)
+        self.critic_1_target = copy.deepcopy(self.critic_1)
+        self.critic_2_target = copy.deepcopy(self.critic_2)
+        self.critic_1_optimizer = torch.optim.Adam(self.critic_1.parameters(), lr=3e-4)
+        self.critic_2_optimizer = torch.optim.Adam(self.critic_2.parameters(), lr=3e-4)
+        self.verify_marl = "matd3_local"
+
+    def update_joint(self, replay_memory, current_lambda, batch_size=64, actor_enabled=True,
+                     td3_delay_cost_enabled=False, mu_delay=0.0, delay_cost_scale_packets=10.0, **_ignored):
+        (state, action, next_state, not_done, cur_mask, next_mask, r_local,
+         phi_pre, phi_post) = replay_memory.sample_factored(
+            batch_size, current_lambda,
+            mu_delay=(float(mu_delay) if td3_delay_cost_enabled else 0.0),
+            delay_cost_scale_packets=delay_cost_scale_packets)
+        obs = per_uav_obs(state)
+        nobs = per_uav_obs(next_state)
+        cur = cur_mask.to(torch.float32)
+        cont = next_mask.to(torch.float32) * not_done
+        r_local = r_local + self.gamma * cont * phi_post - phi_pre
+        with torch.no_grad():
+            _, s2, h2, v2 = self.actor_target(nobs)
+            noise = (torch.randn((*s2.shape, 3), device=s2.device) * self.policy_noise).clamp(
+                -self.noise_clip, self.noise_clip)
+            s2 = (s2 + noise[..., 0]).clamp(-1, 1)
+            h2 = torch.remainder(h2 + noise[..., 1] + 1.0, 2.0) - 1.0
+            v2 = (v2 + noise[..., 2]).clamp(-1, 1)
+            joint2 = torch.stack((s2, h2, v2), dim=-1).reshape(s2.shape[0], -1)
+            # UAVs outside the policy (Search, gateway) appear as hovering, exactly as in the replayed actions
+            a2 = _mask_feats(action_features_from_joint(joint2), next_mask.bool())
+            all2 = _same_joint(a2)
+            tq = torch.min(self.critic_1_target(nobs, a2, next_state, all2),
+                           self.critic_2_target(nobs, a2, next_state, all2))
+            y = r_local + self.gamma * cont * tq
+        af = action_features_from_joint(action)
+        all_af = _same_joint(af)
+        denom = cur.sum().clamp(min=1.0)
+        loss1 = (cur * (self.critic_1(obs, af, state, all_af) - y) ** 2).sum() / denom
+        loss2 = (cur * (self.critic_2(obs, af, state, all_af) - y) ** 2).sum() / denom
+        self.critic_1_optimizer.zero_grad(set_to_none=True)
+        loss1.backward()
+        self.critic_1_optimizer.step()
+        self.critic_2_optimizer.zero_grad(set_to_none=True)
+        loss2.backward()
+        self.critic_2_optimizer.step()
+        self.num_critic_update_iteration += 1
+        self.num_training += 1
+        actor_updated = False
+        actor_loss_value = None
+        if self.num_critic_update_iteration % self.policy_delay == 0:
+            if actor_enabled:
+                feats, _, _, _ = self.actor(obs)
+                own = torch.eye(NUM, device=feats.device, dtype=torch.bool).view(1, NUM, NUM, 1)
+                # joint[b, i] = replayed joint action with UAV i's slot replaced by pi(o_i)
+                joint = torch.where(own, feats.unsqueeze(1), all_af.detach())
+                actor_loss = -(cur * self.critic_1(obs, feats, state, joint)).sum() / denom
+                self.actor_optimizer.zero_grad(set_to_none=True)
+                actor_loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 5.0)
+                self.actor_optimizer.step()
+                actor_loss_value = float(actor_loss.detach().cpu())
+                with torch.no_grad():
+                    for p, tp in zip(self.actor.parameters(), self.actor_target.parameters()):
+                        tp.data.mul_(1.0 - self.tau).add_(self.tau * p.data)
+                self.num_target_actor_update_iteration += 1
+                self.num_actor_update_iteration += 1
+                actor_updated = True
+            with torch.no_grad():
+                for net, tnet in ((self.critic_1, self.critic_1_target), (self.critic_2, self.critic_2_target)):
+                    for p, tp in zip(net.parameters(), tnet.parameters()):
+                        tp.data.mul_(1.0 - self.tau).add_(self.tau * p.data)
+            self.num_target_critic_update_iteration += 1
+        self.last_joint_update = {
+            "critic_1_loss": float(loss1.detach().cpu()),
+            "critic_2_loss": float(loss2.detach().cpu()),
+            "actor_loss": actor_loss_value,
+            "actor_updated": actor_updated,
+            "mean_local_reward_active": float(((cur * r_local).sum() / denom).detach().cpu()),
+        }
+        return actor_updated
+
+
+# ---------------------------------------------------------------------------------------------
 # VERIFICATION-ONLY ablation: conventional independent learning with the TEAM reward.
 # Enabled by UAV_VERIFY_MARL=itd3_team. Identical to FactoredTD3 (shared per-UAV actor and
 # critic on o_i, per-UAV TD, same masks and gamma) except that every active UAV's critic is

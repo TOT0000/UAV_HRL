@@ -70,6 +70,30 @@ All results come from a single training seed (20260817).
 
 ## Analysis and plotting scripts
 
+The latest comparison uses `NoShaping_e300` as **Ours** (blue) and
+`MATD3_local_e300` as **MATD3** (green). Ours has both PBRS switches disabled;
+the MATD3 run has shaping enabled, so the plotted comparison changes both
+the critic input and shaping. Both runs use 1% movement and routing DVP targets.
+Use `noshaping_env.sh` and `matd3_local_env.sh` for these configurations.
+
+Run the following from the repository root using the environment with
+Matplotlib and NumPy installed:
+
+```bash
+python verification/plot_critic_comparison.py
+python verification/plot_noshaping_paper_curves.py
+python verification/plot_noshaping_training.py
+```
+
+The scripts read the existing experiment histories; they do not start training.
+Their default results directory matches the local layout
+`<workspace>/verification_20261210/UAV_HRL_verify` and
+`<workspace>/results/verification_20261210`. On another machine, set
+`UAV_RESULTS_ROOT` to the directory containing `NoShaping_e300` and
+`MATD3_local_e300` before running. `UAV_WORKSPACE_ROOT` can instead override
+the workspace used for the default results path. Histories, model checkpoints
+and generated plots remain outside Git.
+
 - `c9util_compare.py "260 270 280 290 300" NEW_PREFIX OTHER_PREFIX...`: paired comparison averaged over model snapshots
 - `geom_eval.py`: noise-free flights that log FOV altitude, distance and sensing quality
 
