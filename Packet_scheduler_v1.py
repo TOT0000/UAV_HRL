@@ -3698,6 +3698,12 @@ class PacketEngine:
 
         if uav_hop_observer is not None and not callable(uav_hop_observer):
             raise TypeError("uav_hop_observer must be callable")
+        # VERIFICATION-ONLY (UAV_VERIFY_ROUTE_LOCAL_REWARD=1): per-UAV routing reward. Bits delivered in this slot
+        # are split over the UAVs that handled each packet (the movement layer's rule) and collected here.
+        route_local = os.environ.get("UAV_VERIFY_ROUTE_LOCAL_REWARD") == "1"
+        if route_local and not getattr(self, "_verify_attrib", False):
+            raise ValueError("UAV_VERIFY_ROUTE_LOCAL_REWARD=1 needs UAV_VERIFY_FACTORED_ATTRIB=1")
+        self._verify_route_credit = {} if route_local else None
         if held_action_packet_observer is not None and not callable(
             held_action_packet_observer
         ):
@@ -4692,10 +4698,18 @@ class PacketEngine:
         )
         result["delivery_routing_reward"] = global_reward
         result["global_routing_reward"] = global_reward
+        credit = self._verify_route_credit
+        self._verify_route_credit = None
         for sender in actions:
+            own = (complete_useful_bits_routing_reward(credit.get(int(sender), 0.0))
+                   if credit is not None else global_reward)
             result["reward_by_sender"][sender] = (
-                global_reward + result["progress_reward_by_sender"][sender]
+                own + result["progress_reward_by_sender"][sender]
             )
+        if credit is not None:
+            result["verify_route_credit_total_bits"] = math.fsum(credit.values())
+            result["verify_route_credit_to_senders_bits"] = math.fsum(
+                credit.get(int(sender), 0.0) for sender in actions)
         result["total_routing_reward"] = global_reward + result["progress_routing_reward"]
         result["shared_reward_row_sum"] = global_reward * len(actions)
         result["routing_reward_row_sum"] = math.fsum(
@@ -5931,8 +5945,11 @@ class PacketEngine:
             self._verify_unattributed_bits += float(useful_bits)
             return
         share = float(useful_bits) / len(ids)
+        route_credit = getattr(self, "_verify_route_credit", None)
         for uav_id in ids:
             self._verify_bits_by_uav[uav_id] += share
+            if route_credit is not None:
+                route_credit[uav_id] = route_credit.get(uav_id, 0.0) + share
 
     def verify_take_interval_attribution(self, deadline_bucket, sr_to_com_uav):
         """Return and reset per-UAV delivered useful bits since the last call, plus per-UAV

@@ -1661,6 +1661,41 @@ def _movement_complete_useful_bits(slot_result):
     return complete
 
 
+_VERIFY_ROUTING_RULE_RNG = np.random.default_rng(20261223)
+
+
+def _verify_rule_next_hop(rule, uid, state, mask):
+    """VERIFICATION-ONLY fixed next-hop rules over the legal set (action uid = WAIT, used only when forced).
+    random   : uniform over legal forwarding actions
+    greedy   : the GS when legal, otherwise the legal relay with the largest GS progress (ties: capacity)
+    capacity : the legal forwarding action with the largest link capacity
+    """
+    from experiment_config import (
+        ROUTING_ACTION_DIM, ROUTING_ACTION_FEATURE_GROUPS, ROUTING_NON_ACTION_FEATURE_DIM,
+    )
+    legal = np.asarray(mask, dtype=bool).copy()
+    legal[int(uid)] = False
+    options = np.flatnonzero(legal)
+    if options.size == 0:
+        return int(uid)
+    if rule == "random":
+        return int(_VERIFY_ROUTING_RULE_RNG.choice(options))
+    width = ROUTING_ACTION_DIM
+    base = ROUTING_NON_ACTION_FEATURE_DIM
+    feature = lambda name: np.asarray(state, dtype=np.float64)[
+        base + ROUTING_ACTION_FEATURE_GROUPS.index(name) * width:
+        base + (ROUTING_ACTION_FEATURE_GROUPS.index(name) + 1) * width]
+    capacity = feature("link_capacity")
+    if rule == "capacity":
+        return int(options[np.argmax(capacity[options])])
+    if rule == "greedy":
+        if legal[ROUTING_ACTION_DIM - 1]:
+            return int(ROUTING_ACTION_DIM - 1)
+        progress = feature("gs_progress_norm")
+        return int(options[np.lexsort((-capacity[options], -progress[options]))[0]])
+    raise ValueError(f"unknown UAV_VERIFY_EVAL_ROUTING rule: {rule}")
+
+
 def _select_routing_actions(
     ddqn,
     states,
@@ -1711,6 +1746,15 @@ def _select_routing_actions(
     selection_order = []
 
     def select_one(uid, mask):
+        # VERIFICATION-ONLY (evaluation launcher sets UAV_VERIFY_EVAL_ROUTING): replace the learned next-hop
+        # choice by a fixed rule over the same legal set, to measure what the learned routing adds.
+        rule = os.environ.get("UAV_VERIFY_EVAL_ROUTING")
+        if rule:
+            return _verify_rule_next_hop(rule, uid, states[uid], mask), {
+                "decision_branch": f"verify_rule_{rule}",
+                "zero_legal_prior_mass_fallback": False,
+                "exploration_distribution": None,
+            }
         if exploration_prior is None:
             selection_kwargs = dict(
                 state=states[uid],
@@ -4836,7 +4880,9 @@ def train(
                 environment_actor_calls += 1
             elif _uses_warmup_random_action(
                 total_joint_transitions, movement_timing["movement_behavior_start_steps"]
-            ):
+            ) or os.environ.get("UAV_VERIFY_TRAIN_RANDOM_MOVEMENT") == "1":
+                # VERIFICATION-ONLY (UAV_VERIFY_TRAIN_RANDOM_MOVEMENT=1): uniform random movement for the whole
+                # training run (the warm-up behaviour, never switched off); the movement learner is not updated.
                 action_source = "warmup_random"
                 episode_warmup_random_action_intervals += 1
                 raw_joint_action = rng_streams.numpy(
@@ -6043,6 +6089,7 @@ def train(
                 not evaluation
                 and method_spec.learns_movement
                 and total_joint_transitions >= movement_timing["movement_critic_start_steps"]
+                and os.environ.get("UAV_VERIFY_TRAIN_RANDOM_MOVEMENT") != "1"
                 and joint_replay.size >= config.batch_size
             ):
                 update_kwargs = {}

@@ -49,6 +49,12 @@ def create_movement_agent(
                 raise ValueError("UAV_VERIFY_MARL=matd3_local needs UAV_VERIFY_FACTORED=1 (per-UAV rewards)")
             from factored_td3 import LocalRewardMATD3
             agent_class = LocalRewardMATD3
+        elif os.environ.get("UAV_VERIFY_MARL") in ("central_td3", "mappo"):
+            # VERIFICATION-ONLY architecture baselines on the final version (see verify_baselines.py).
+            if os.environ.get("UAV_VERIFY_FACTORED") != "1":
+                raise ValueError("UAV_VERIFY_MARL=%s needs UAV_VERIFY_FACTORED=1" % os.environ["UAV_VERIFY_MARL"])
+            from verify_baselines import CentralTD3, MAPPO
+            agent_class = CentralTD3 if os.environ["UAV_VERIFY_MARL"] == "central_td3" else MAPPO
         elif os.environ.get("UAV_VERIFY_MARL") == "itd3_team":
             # VERIFICATION-ONLY ablation: per-UAV critic trained on the team reward.
             from factored_td3 import IndependentTeamTD3
