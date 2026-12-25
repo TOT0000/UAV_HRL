@@ -1,5 +1,6 @@
 """5-snapshot paired comparison of runs. usage: c9util_compare.py "EP EP ..." NEW_PREFIX OTHER_PREFIX..."""
 import csv,json,os,re,sys,glob,numpy as np
+csv.field_size_limit(2**31-1)
 EPS=[int(x) for x in sys.argv[1].split()]; P=sys.argv[2:]
 def rows(p,e,k="actor"):
     t=open(f"eval_logs/{p}_ep{e}_{k}_diag.log",encoding="utf-8",errors="replace").read(); m=re.findall(r'"evaluation_directory": "([^"]+)"',t)

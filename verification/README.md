@@ -26,7 +26,15 @@ bash verification/auto_eval_generic.sh <RUN_NAME> <EVAL_PREFIX> <env file> <LAST
 | P5C1e300_route1 | `p5c1_e300_route1_env.sh` | P5C1_explore300 + routing DVP target 1%, relative lambda update (eta 0.13, cap 3), routing reward in Mbit, cost scaled by b-bar |
 | P5C1e300_idle | `p5c1_e300_idle_env.sh` | P5C1_explore300 + idle UAVs controlled by the agent (UAV 0 stays at the GS) |
 | P5C1e300_idle_route1 | `p5c1_e300_idle_route1_env.sh` | idle + route1 combined |
-| **P5C1e300_idle_route1_c9util_conn** | `p5c1_e300_idle_route1_c9util_conn_env.sh` | **current best**: idle + route1 + quality-based C9 penalty (weight 1.0) + shared direct connectivity penalty (weight 2) + connectivity observation |
+| **Final_e300** | `final_env.sh` | **final version (Ours)**: NoShaping_e300 + per-UAV routing reward (bits delivered in a slot split over the UAVs that handled each packet; `UAV_VERIFY_ROUTE_LOCAL_REWARD=1`) |
+| NoShaping_e300 | `noshaping_env.sh` | P5C1e300_idle_route1_c9util_conn with all reward shaping off |
+| FinalRel_e300 | `final_rel_env.sh` | Final_e300 with the movement delay dual unified with the routing one (relative-error update, eta 0.13, cost mu * b-bar per violation) |
+| MATD3_final_e300 | `matd3_final_env.sh` | Final_e300 with an MATD3 movement layer (individual rewards, centralized twin critics on the global state and all actions) |
+| Central_e300 | `central_final_env.sh` | Final_e300 with a single-agent TD3 movement layer (one actor/critic over the joint action, team reward) |
+| MAPPO_e300 | `mappo_final_env.sh` | Final_e300 with a MAPPO movement layer, MAPPO default exploration (initial std 1.0, entropy 0.01) |
+| MAPPO2_e300 | `mappo2_final_env.sh` | MAPPO_e300 with initial std 0.2 and no entropy bonus |
+| RandMove_e300 | `randmove_final_env.sh` | Final_e300 with uniform random movement for the whole run (routing still trained) |
+| P5C1e300_idle_route1_c9util_conn | `p5c1_e300_idle_route1_c9util_conn_env.sh` | idle + route1 + quality-based C9 penalty (weight 1.0) + shared direct connectivity penalty (weight 2) + connectivity observation |
 | P5C1e300_idle_c9util | `p5c1_e300_idle_c9util_env.sh` | idle + quality-based C9 penalty, `1 - coverage * image quality` averaged over FOV UAVs (weight 1.0) |
 | P5C1e300_idle_route1_c9w05 | `p5c1_e300_idle_route1_c9w05_env.sh` | idle + route1 + quality-based C9 penalty with weight 0.5 |
 | P7_full | `p7_env.sh` | P7 package: degradation-triggered reassignment, no C9/COM penalty, relative dual updates on both layers, 1% targets |
@@ -45,7 +53,10 @@ Earlier runs (P1-P6, V*, W*, M1, I1) were launched with inline `export` lines, n
 
 | Run | Episodes averaged | EE | DVP |
 |---|---|---|---|
-| **P5C1e300_idle_route1_c9util_conn** | 260-300 | **302.5** | **0.61%** |
+| **Final_e300 (Ours)** | 260-300 | **310.8** | 0.69% |
+| FinalRel_e300 | 260-300 | 307.6 | **0.50%** |
+| NoShaping_e300 | 260-300 | 306.1 | 0.67% |
+| P5C1e300_idle_route1_c9util_conn | 260-300 | 302.5 | 0.61% |
 | P5C1e300_idle_c9util | 260-300 | 288.8 | 1.67% |
 | P5C1e300_idle_route1_c9w05 | 260-300 | 279.6 | 1.67% |
 | P5C1e300_idle | 260-300 | 259.7 | 0.73% |
@@ -58,7 +69,19 @@ Earlier runs (P1-P6, V*, W*, M1, I1) were launched with inline `export` lines, n
 | P8_pen_pbrs | 110-150 | 210.2 | 1.91% |
 | P8_directpen | 110-150 | 180.0 | 1.46% |
 
-All results come from a single training seed (20260817).
+Movement-layer architectures on the final version (same rewards, routing and task assignment):
+
+| Movement layer | Run | EE | DVP |
+|---|---|---|---|
+| **Ours** (parameter-shared TD3, per-UAV reward, local critic) | Final_e300 | **310.8** | **0.69%** |
+| MATD3 (per-UAV reward, centralized critic) | MATD3_final_e300 | 211.9 | 1.71% |
+| Random movement | RandMove_e300 | 208.4 | 3.79% |
+| Single-agent TD3 (team reward) | Central_e300 | 147.3 | 16.30% |
+| MAPPO (std 0.2, no entropy bonus) | MAPPO2_e300 | 95.2 | 12.19% |
+| MAPPO (defaults) | MAPPO_e300 | 37.9 | 76.72% |
+
+All results come from a single training seed (20260817), with the same 300-episode budget and no extra tuning of
+the baselines.
 
 ## Resuming and running detached
 
