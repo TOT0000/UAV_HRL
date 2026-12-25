@@ -1,0 +1,2 @@
+# Ablation/A1_P5C_target1_env.sh: same settings as p5c1_e300_env.sh (see FINAL_VERSION/README.md)
+source "$(dirname -- "${BASH_SOURCE[0]}")/../../p5c1_e300_env.sh"

@@ -7,6 +7,11 @@ All verification behaviour in the code is behind `UAV_VERIFY_*` environment swit
 > The scripts use absolute paths (`C:/Users/admin/Desktop/112503003/...`, Git Bash `/c/...`).
 > Edit them before running on another machine.
 
+## Named final version
+
+`FINAL_VERSION/` gives the final method (`Ours`), the movement-layer baselines (`MATD3`, `MAPPO`,
+`SingleAgentTD3`, `Random`) and the ablations (`Ablation/A1`-`A9`) readable names; see `FINAL_VERSION/README.md`.
+
 ## How a run is launched
 
 ```bash
